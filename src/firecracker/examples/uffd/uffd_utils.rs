@@ -227,6 +227,23 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Creates a runtime serving faults from caller-provided memory, which must stay
+    /// mapped and readable for `backing_memory_size` bytes for the life of the runtime.
+    pub fn with_backing_memory(
+        stream: UnixStream,
+        backing_memory: *mut u8,
+        backing_memory_size: usize,
+    ) -> Self {
+        Self {
+            stream,
+            backing_file: None,
+            backing_memory,
+            backing_memory_size,
+            uffds: HashMap::default(),
+            memfd: None,
+        }
+    }
+
     pub fn new(stream: UnixStream, backing_file: Option<File>) -> Self {
         let mut backing_memory = ptr::null_mut();
         let mut backing_memory_size = 0;
