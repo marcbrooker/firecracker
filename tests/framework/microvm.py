@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import psutil
 from tenacity import (
@@ -1160,6 +1160,8 @@ class Microvm:
         huge_pages: Optional[HugePagesConfig] = None,
         uffd_handler_name: str = None,
         mem_backend: bool = False,
+        uffd_base_layers: Sequence[Path] = (),
+        track_dirty_pages: Optional[bool] = None,
     ):
         """Restore a snapshot
 
@@ -1171,6 +1173,11 @@ class Microvm:
         handler through UFFD. With `mem_backend` as well, the restore uses
         `backend_type: SharedMemfd`: the handler additionally receives the
         guest memory memfd.
+
+        `uffd_base_layers` are the memory files `snapshot.mem` is a diff
+        over, oldest first, for handlers that serve a chain of layers
+        (`layered`). `track_dirty_pages` overrides the default, which is to
+        track only when restoring a Diff snapshot.
         """
         self.backend.require_restore_support()
 
@@ -1179,11 +1186,21 @@ class Microvm:
         backend_type = "SharedMemfd" if mem_backend else "Uffd"
         if mem_backend:
             assert uffd_handler_name, "a memory backend needs a handler"
+
+        if uffd_base_layers and not uffd_handler_name:
+            raise ValueError("uffd_base_layers needs a uffd handler")
+        jailed_layers = []
+        for i, layer in enumerate(uffd_base_layers):
+            jailed = Path(self.chroot()) / f"base{i}.mem"
+            hardlink_or_copy(Path(layer), jailed)
+            jailed_layers.append(jailed.name)
+
         if uffd_handler_name:
             self.uffd_handler = spawn_pf_handler(
                 self,
                 uffd_handler(uffd_handler_name, binary_dir=self.fc_binary_path.parent),
                 jailed_snapshot,
+                base_layers=jailed_layers,
             )
 
         jailed_mem = Path("/") / jailed_snapshot.mem.name
@@ -1267,7 +1284,11 @@ class Microvm:
         self.api.snapshot_load.put(
             mem_backend=mem_backend_config,
             snapshot_path=str(jailed_vmstate),
-            enable_diff_snapshots=jailed_snapshot.snapshot_type.needs_dirty_page_tracking,
+            enable_diff_snapshots=(
+                jailed_snapshot.snapshot_type.needs_dirty_page_tracking
+                if track_dirty_pages is None
+                else track_dirty_pages
+            ),
             resume_vm=resume,
             **optional_kwargs,
         )

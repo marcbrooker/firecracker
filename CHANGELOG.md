@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- Added `uffd_layered_handler`, an example page-fault handler that restores a
+  microVM from a Full snapshot followed by a chain of Diff snapshots.
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
   [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
   [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),
