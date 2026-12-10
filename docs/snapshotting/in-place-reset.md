@@ -14,9 +14,10 @@ fuzzing.
 Both requests need the microVM to be paused.
 
 - `PUT /snapshot/reset-mark` records the reset point: the vCPU, interrupt
-  controller and device state, a copy of guest memory, and a reflink copy of
-  each writable drive (made in the drive's directory, so its filesystem must
-  support reflinks, as XFS and btrfs do). A later mark replaces it.
+  controller and device state, guest memory (see
+  [what the mark copies](#what-the-mark-copies)), and a reflink copy of each
+  writable drive (made in the drive's directory, so its filesystem must support
+  reflinks, as XFS and btrfs do). A later mark replaces it.
 - `PUT /snapshot/reset` puts the microVM back to the reset point. It stays
   paused. The response reports how many guest pages were copied back and how
   long each part took.
@@ -54,6 +55,27 @@ curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
 The KVM VM, its memory slots, vCPU threads, irqfds and ioeventfds stay as they
 are, which is where most of a snapshot restore's time goes.
 
+## What the mark copies
+
+The mark copies only the guest pages it cannot get back another way, found from
+`/proc/self/pagemap`:
+
+- **Restored from a snapshot with the File backend.** Guest memory is a private
+  mapping of the snapshot memory file, so a page the guest has not written still
+  reads from the file. The mark copies only the pages written since the restore,
+  and maps the file read-only to take the rest back from. That mapping shares
+  the page cache with the guest's own, so it costs no private memory. The
+  snapshot memory file must not change while the reset point is in use, which
+  the restored microVM already needs: do not write a new snapshot into it.
+- **Booted microVM.** A page the guest never touched reads as zero, so only the
+  pages present (or swapped out) are copied.
+- **Otherwise** (UFFD, shared memfd or hugetlbfs memory, or no access to
+  `/proc/self/pagemap`), all of guest memory is copied.
+
+A 512 MiB guest, marked after booting and writing 32 MiB, costs 78 MiB of
+private memory at the mark instead of 512 MiB; restored from a snapshot and
+marked, it costs about 1 MiB.
+
 ## Hot pages
 
 `PUT /snapshot/reset-mark` with `{"hot_pages": true}` turns on KVM's manual
@@ -72,7 +94,7 @@ time, and costs extra copying when the pages it writes keep moving.
 - VMGenID is not changed, so the guest is not told it went back. Every reset
   starts the guest from the same RNG state, as restoring one snapshot many times
   does (see [random for clones](random-for-clones.md)).
-- Guest memory is copied in full at the mark, doubling the memory a microVM
-  uses.
+- With UFFD, shared memfd or hugetlbfs memory, the mark copies all of guest
+  memory, and under UFFD reading it loads every page from the handler.
 - `PUT /snapshot/reset` can write the pages it copied back to a file
   (`dirty_bitmap_path`), for measuring how stable a workload's dirty set is.

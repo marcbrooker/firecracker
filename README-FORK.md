@@ -54,7 +54,16 @@ takes:
 | 3 VMs | 64 MiB         | 7.9 ms        | 3.9 ms / 0.02 ms / 0.6 ms                    |
 
 That is about 14 times faster than the 72 ms restore. Marking takes about 100 ms
-per VM, once.
+per VM, once (less since the change below).
+
+**What a mark costs in memory** (512 MiB guest that has written 32 MiB, debug
+build). The mark copies only the guest pages it cannot get back from the
+snapshot file or as zeros:
+
+| microVM                                   | private memory added | mark time       |
+| ----------------------------------------- | -------------------- | --------------- |
+| booted                                    | 512 MiB -> 78 MiB    | 203 ms -> 48 ms |
+| restored from a File-backed Full snapshot | 512 MiB -> 1 MiB     | 159 ms -> 19 ms |
 
 **What dirty tracking costs the guest.** After each reset, KVM write-protects
 guest pages again, so the guest's first write to each page takes a fault: about

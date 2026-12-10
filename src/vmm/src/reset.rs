@@ -5,7 +5,8 @@
 //! a new process or a snapshot load.
 //!
 //! `mark` (VM paused) records the full machine state the way a snapshot
-//! would (vCPUs, GIC, devices), copies guest memory aside, and reflinks
+//! would (vCPUs, GIC, devices), keeps a copy of the guest pages it cannot
+//! get back from the snapshot file or as zeros (see `pristine`), and reflinks
 //! every writable drive. `reset` (VM paused) then:
 //!
 //! - copies back only the pages written since the mark, found from KVM's
@@ -41,14 +42,17 @@ use serde::Serialize;
 use vm_memory::GuestMemoryBackend;
 
 use crate::arch::host_page_size;
+use crate::logger::info;
 use crate::persist::{MicrovmState, VmInfo};
-use crate::utils::u64_to_usize;
 use crate::vmm_config::snapshot::{MarkParams, ResetParams};
-use crate::vstate::memory::{GuestMemoryExtension, GuestMemoryRegion};
+use crate::vstate::memory::GuestMemoryExtension;
 use crate::vstate::vcpu::VcpuState;
 use crate::vstate::vm::KvmVm;
 use crate::vstate::vm::{VmError, or_dirty_bitmap};
 use crate::{DirtyBitmap, VmState, Vmm, VmmError};
+
+mod pristine;
+use pristine::Pristine;
 
 /// `FICLONE` from linux/fs.h: `_IOW(0x94, 9, int)`.
 const FICLONE: libc::c_ulong = 0x4004_9409;
@@ -58,9 +62,8 @@ const FICLONE: libc::c_ulong = 0x4004_9409;
 pub struct ResetPoint {
     state: MicrovmState,
     vcpus: Vec<Arc<VcpuState>>,
-    /// Guest memory at the mark, one buffer per region (unplugged slots
-    /// left zero).
-    pristine: Vec<Vec<u8>>,
+    /// Guest memory at the mark, one per region (see `pristine`).
+    pristine: Vec<Pristine>,
     /// Pages dirty (against the node the VM runs from) at the mark. Pending
     /// for the next diff snapshot again after every reset (`dirty_base`).
     base_dirty: DirtyBitmap,
@@ -165,12 +168,13 @@ fn reset_memory(
                 while p < npages && bit(words, p) {
                     p += 1;
                 }
-                let (off, len) = (start * page, (p - start) * page);
-                // SAFETY: `off + len` is within the slot, and `base + off +
-                // len` within `src`, the region's length; the guest is paused
-                // and device emulation is stopped.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr().add(base + off), dst.add(off), len);
+                for q in start..p {
+                    let old = src.page(base / page + q);
+                    // SAFETY: page `q` is within the slot; the guest is
+                    // paused and device emulation is stopped.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(old.as_ptr(), dst.add(q * page), page);
+                    }
                 }
                 stats.pages += (p - start) as u64;
             }
@@ -266,7 +270,7 @@ fn reset_memory_hot(
                         // SAFETY: `off + page` is within the slot, and `base +
                         // off + page` within `src`; the guest is paused.
                         let cur = unsafe { std::slice::from_raw_parts(dst.add(off), page) };
-                        let old = &src[base + off..base + off + page];
+                        let old = src.page(first_page + first + j);
                         if *h != 0 {
                             stats.compared += 1;
                             written = cur != old;
@@ -412,31 +416,18 @@ impl Vmm {
         if params.hot_pages {
             kvm_vm.enable_manual_dirty_log()?;
         }
-        let page = host_page_size();
+        let uffd = kvm_vm.common.uffd.is_some();
         let mut pristine = Vec::new();
         let mut hot = Vec::new();
+        let (mut copied, mut total) = (0usize, 0usize);
         for region in kvm_vm.guest_memory().iter() {
-            let mut buf = vec![0u8; u64_to_usize(region.len())];
-            for (i, (slot, plugged)) in region.slots().enumerate() {
-                if !plugged {
-                    continue;
-                }
-                let base = i * region.slot_size;
-                let len = slot.slice.len();
-                // SAFETY: the slot maps `len` bytes of guest memory and `buf`
-                // has room at `base`; the vCPUs are paused and device
-                // emulation is stopped, so nothing writes it while we read.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        slot.slice.ptr_guard().as_ptr(),
-                        buf.as_mut_ptr().add(base),
-                        len,
-                    );
-                }
-            }
-            hot.push(vec![0u8; buf.len() / page]);
-            pristine.push(buf);
+            let region_pristine = Pristine::capture(region, uffd);
+            copied += region_pristine.copied_pages();
+            total += region_pristine.pages();
+            hot.push(vec![0u8; region_pristine.pages()]);
+            pristine.push(region_pristine);
         }
+        info!("in-place reset mark: copied {copied} of {total} guest pages");
 
         // Pages dirty against the snapshot the VM runs from stay visible to
         // later snapshots; from here on, count pages written since the mark.

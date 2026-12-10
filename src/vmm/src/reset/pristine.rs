@@ -1,0 +1,352 @@
+// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The guest memory an in-place reset goes back to.
+//!
+//! Copying all of guest memory at the mark costs a private copy the size of
+//! the guest, and reading it forces every untouched page in. Most pages
+//! need no copy: the mark reads `/proc/self/pagemap` and copies only the
+//! pages the guest's mapping holds privately.
+//!
+//! - Memory restored from a snapshot file with the File backend is a
+//!   `MAP_PRIVATE` mapping of that file. A page the guest has not written
+//!   still reads from the file, so it is taken back from a read-only shared
+//!   mapping of the same file: page cache, no private memory. Only pages
+//!   that were written (copied on write) before the mark are copied. The
+//!   snapshot file must not change while the reset point is in use, as the
+//!   guest's own mapping already needs.
+//! - Anonymous memory (a booted microVM): a page that was never touched reads
+//!   as zero, so only the pages present (or swapped out) are copied.
+//! - Everything else (shared memfd, hugetlbfs, UFFD, no pagemap access) is
+//!   copied in full, as before.
+
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+
+use vm_memory::GuestMemoryRegion;
+
+use crate::arch::host_page_size;
+use crate::utils::u64_to_usize;
+use crate::vstate::memory::GuestRegionMmapExt;
+
+/// pagemap entry: page present in RAM.
+const PM_PRESENT: u64 = 1 << 63;
+/// pagemap entry: page swapped out.
+const PM_SWAP: u64 = 1 << 62;
+/// pagemap entry: page is file-backed or shared anonymous.
+const PM_FILE: u64 = 1 << 61;
+/// `index` value for a page that comes from the region's base, not a copy.
+const FROM_BASE: u32 = u32::MAX;
+
+/// Where pages that were not copied at the mark come from.
+#[derive(Debug)]
+enum Base {
+    /// Every page was copied.
+    None,
+    /// The page reads as zero.
+    Zero,
+    /// A read-only shared mapping of the snapshot file region.
+    File(ReadOnlyMap),
+}
+
+/// A read-only `MAP_SHARED` mapping, unmapped on drop.
+#[derive(Debug)]
+struct ReadOnlyMap {
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is read-only and owned by this value; sharing a
+// pointer to it between threads is sound.
+unsafe impl Send for ReadOnlyMap {}
+// SAFETY: as above.
+unsafe impl Sync for ReadOnlyMap {}
+
+impl ReadOnlyMap {
+    fn new(file: &File, offset: u64, len: usize) -> std::io::Result<Self> {
+        let offset = libc::off_t::try_from(offset)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: a fresh mapping of a valid fd; the result is checked.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED | libc::MAP_NORESERVE,
+                file.as_raw_fd(),
+                offset,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            ptr: ptr.cast(),
+            len,
+        })
+    }
+}
+
+impl Drop for ReadOnlyMap {
+    fn drop(&mut self) {
+        // SAFETY: `ptr`/`len` are this value's own mapping.
+        unsafe {
+            libc::munmap(self.ptr.cast_mut().cast(), self.len);
+        }
+    }
+}
+
+/// One guest memory region as it was at the mark.
+#[derive(Debug)]
+pub(crate) struct Pristine {
+    page: usize,
+    /// The pages copied at the mark, `page` bytes each.
+    copies: Vec<u8>,
+    /// Per page of the region: its index in `copies`, or `FROM_BASE`.
+    index: Vec<u32>,
+    base: Base,
+    zero: Vec<u8>,
+}
+
+/// How the region's memory is backed, for choosing what to copy.
+enum Backing<'a> {
+    /// `MAP_PRIVATE` of a file, at this offset.
+    PrivateFile(&'a File, u64),
+    /// `MAP_PRIVATE` anonymous.
+    Anonymous,
+    /// Anything else: copy everything.
+    Other,
+}
+
+fn backing(region: &GuestRegionMmapExt, uffd: bool) -> Backing<'_> {
+    let flags = region.inner.flags();
+    let page = host_page_size();
+    if uffd
+        || flags & libc::MAP_PRIVATE == 0
+        || flags & libc::MAP_HUGETLB != 0
+        || !u64_to_usize(region.len()).is_multiple_of(page)
+    {
+        return Backing::Other;
+    }
+    match region.inner.file_offset() {
+        Some(fo) => Backing::PrivateFile(fo.file(), fo.start()),
+        None => Backing::Anonymous,
+    }
+}
+
+/// Read the pagemap entries of `npages` pages from host address `addr`.
+fn pagemap(addr: usize, npages: usize) -> std::io::Result<Vec<u64>> {
+    let file = File::open("/proc/self/pagemap")?;
+    let page = host_page_size();
+    let mut raw = vec![0u8; npages * 8];
+    file.read_exact_at(&mut raw, (addr / page * 8) as u64)?;
+    Ok(raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect())
+}
+
+impl Pristine {
+    /// Record `region` as it is now. The vCPUs must be paused and device
+    /// emulation stopped. `uffd`: guest memory is served by a userfaultfd
+    /// handler, so an absent page is not known to be zero or the file's.
+    pub(crate) fn capture(region: &GuestRegionMmapExt, uffd: bool) -> Self {
+        let page = host_page_size();
+        let npages = u64_to_usize(region.len()) / page;
+        let mut out = Pristine {
+            page,
+            copies: Vec::new(),
+            index: vec![FROM_BASE; npages],
+            base: Base::None,
+            zero: vec![0; page],
+        };
+        let base_ptr = region.inner.as_ptr() as usize;
+        let entries = match backing(region, uffd) {
+            Backing::Other => None,
+            Backing::PrivateFile(file, offset) => {
+                match (
+                    ReadOnlyMap::new(file, offset, npages * page),
+                    pagemap(base_ptr, npages),
+                ) {
+                    (Ok(map), Ok(entries)) => {
+                        out.base = Base::File(map);
+                        // Copy the pages the guest holds privately; the
+                        // rest still read from the file.
+                        Some(
+                            entries
+                                .iter()
+                                .map(|e| e & (PM_PRESENT | PM_SWAP) != 0 && e & PM_FILE == 0)
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    _ => None,
+                }
+            }
+            Backing::Anonymous => pagemap(base_ptr, npages).ok().map(|entries| {
+                out.base = Base::Zero;
+                entries
+                    .iter()
+                    .map(|e| e & (PM_PRESENT | PM_SWAP) != 0)
+                    .collect()
+            }),
+        };
+        let copy = |p: usize| entries.as_ref().is_none_or(|e| e[p]);
+        let ncopies = (0..npages).filter(|p| copy(*p)).count();
+        out.copies = vec![0u8; ncopies * page];
+        let mut next = 0usize;
+        for (i, (slot, plugged)) in region.slots().enumerate() {
+            let first = i * region.slot_size / page;
+            let src = slot.slice.ptr_guard().as_ptr();
+            for p in 0..slot.slice.len() / page {
+                if !plugged || !copy(first + p) {
+                    continue;
+                }
+                // SAFETY: `p * page + page` is within the slot, and `copies`
+                // has room for page `next`; the guest is paused.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(p * page),
+                        out.copies.as_mut_ptr().add(next * page),
+                        page,
+                    );
+                }
+                out.index[first + p] = u32::try_from(next).unwrap();
+                next += 1;
+            }
+        }
+        out.copies.truncate(next * page);
+        if matches!(out.base, Base::None) {
+            // Unplugged slots of a fully copied region read as zero.
+            out.base = Base::Zero;
+        }
+        out
+    }
+
+    /// Page `p` of the region as it was at the mark.
+    pub(crate) fn page(&self, p: usize) -> &[u8] {
+        let page = self.page;
+        match (self.index[p], &self.base) {
+            (FROM_BASE, Base::File(map)) => {
+                assert!((p + 1) * page <= map.len);
+                // SAFETY: page `p` lies within the read-only mapping.
+                unsafe { std::slice::from_raw_parts(map.ptr.add(p * page), page) }
+            }
+            (FROM_BASE, _) => &self.zero,
+            (i, _) => {
+                let i = i as usize;
+                &self.copies[i * page..(i + 1) * page]
+            }
+        }
+    }
+
+    /// Pages copied at the mark.
+    pub(crate) fn copied_pages(&self) -> usize {
+        self.copies.len() / self.page
+    }
+
+    /// Pages in the region.
+    pub(crate) fn pages(&self) -> usize {
+        self.index.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use vm_memory::GuestAddress;
+    use vmm_sys_util::tempfile::TempFile;
+
+    use super::*;
+    use crate::vmm_config::machine_config::HugePageConfig;
+    use crate::vstate::memory;
+
+    const PAGES: usize = 16;
+
+    fn write_page(region: &GuestRegionMmapExt, p: usize, byte: u8) {
+        let page = host_page_size();
+        // SAFETY: page `p` is within the region, which nothing else uses.
+        unsafe { std::ptr::write_bytes(region.inner.as_ptr().add(p * page), byte, page) };
+    }
+
+    fn read_page(region: &GuestRegionMmapExt, p: usize) -> Vec<u8> {
+        let page = host_page_size();
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(region.inner.as_ptr().add(p * page), page) }.to_vec()
+    }
+
+    #[test]
+    fn test_anonymous_copies_only_touched_pages() {
+        let page = host_page_size();
+        let region = memory::anonymous(
+            &[(GuestAddress(0), PAGES * page)],
+            true,
+            HugePageConfig::None,
+        )
+        .unwrap()
+        .remove(0);
+        let region = GuestRegionMmapExt::dram_from_mmap_region(region, 0);
+        write_page(&region, 3, 0xab);
+        write_page(&region, 7, 0xcd);
+        let pristine = Pristine::capture(&region, false);
+        assert_eq!(pristine.pages(), PAGES);
+        assert_eq!(pristine.copied_pages(), 2);
+        assert_eq!(pristine.page(3), vec![0xab; page]);
+        assert_eq!(pristine.page(7), vec![0xcd; page]);
+        assert_eq!(pristine.page(0), vec![0; page]);
+        // Later writes do not change what was captured.
+        write_page(&region, 3, 1);
+        write_page(&region, 0, 2);
+        assert_eq!(pristine.page(3), vec![0xab; page]);
+        assert_eq!(pristine.page(0), vec![0; page]);
+    }
+
+    #[test]
+    fn test_file_copies_only_written_pages() {
+        let page = host_page_size();
+        let file = TempFile::new().unwrap();
+        let contents: Vec<u8> = (0..PAGES)
+            .flat_map(|p| vec![u8::try_from(p).unwrap(); page])
+            .collect();
+        file.as_file().write_all(&contents).unwrap();
+        let region = memory::snapshot_file(
+            file.as_file().try_clone().unwrap(),
+            &[(GuestAddress(0), PAGES * page)],
+            true,
+            HugePageConfig::None,
+        )
+        .unwrap()
+        .remove(0);
+        let region = GuestRegionMmapExt::dram_from_mmap_region(region, 0);
+        // Page 2 read (still the file's), page 5 written (a private copy).
+        assert_eq!(read_page(&region, 2), vec![2; page]);
+        write_page(&region, 5, 0xee);
+        let pristine = Pristine::capture(&region, false);
+        assert_eq!(pristine.copied_pages(), 1);
+        assert_eq!(pristine.page(5), vec![0xee; page]);
+        for p in [0, 2, PAGES - 1] {
+            assert_eq!(pristine.page(p), vec![u8::try_from(p).unwrap(); page]);
+        }
+        // The guest writing more pages later does not change the view.
+        write_page(&region, 2, 9);
+        assert_eq!(pristine.page(2), vec![2; page]);
+    }
+
+    #[test]
+    fn test_uffd_copies_everything() {
+        let page = host_page_size();
+        let region = memory::anonymous(
+            &[(GuestAddress(0), PAGES * page)],
+            true,
+            HugePageConfig::None,
+        )
+        .unwrap()
+        .remove(0);
+        let region = GuestRegionMmapExt::dram_from_mmap_region(region, 0);
+        let pristine = Pristine::capture(&region, true);
+        assert_eq!(pristine.copied_pages(), PAGES);
+    }
+}
