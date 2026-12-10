@@ -110,6 +110,8 @@ pub enum StartMicrovmError {
     GetCpuTemplate(#[from] GetCpuTemplateError),
     /// Invalid kernel command line: {0}
     KernelCmdline(String),
+    /// Cannot attach the prototype doorbell device: {0}
+    AttachDoorbell(io::Error),
     /// Kvm error: {0}
     Kvm(#[from] KvmError),
     /// Cannot load command line string: {0}
@@ -355,6 +357,9 @@ pub fn build_microvm_for_boot(
     )?;
 
     device_manager.attach_root_ports(&kvm_vm)?;
+
+    crate::devices::pseudo::doorbell::attach_from_env(&kvm_vm)
+        .map_err(StartMicrovmError::AttachDoorbell)?;
 
     device_manager.attach_vmgenid_device(&kvm_vm)?;
     device_manager.attach_vmclock_device(&kvm_vm)?;
@@ -648,6 +653,8 @@ pub fn build_microvm_from_snapshot(
     #[allow(unused_mut)]
     let mut device_manager =
         DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
+    crate::devices::pseudo::doorbell::attach_from_env(&kvm_vm)
+        .map_err(StartMicrovmError::AttachDoorbell)?;
 
     let vmm = Vmm {
         instance_info: instance_info.clone(),
