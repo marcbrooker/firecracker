@@ -700,7 +700,7 @@ impl MMIOVirtioDevices {
                         )),
                     }
                 }
-                VirtioDeviceType::Net => Ok(()),
+                VirtioDeviceType::Net | VirtioDeviceType::Vsock => Ok(()),
                 other => Err(format!(
                     "device {devid}: {other:?} devices cannot be reset in place"
                 )),
@@ -730,13 +730,15 @@ impl MMIOVirtioDevices {
     }
 
     /// Put every virtio device back to `states` in place (see `crate::reset`).
-    /// Returns the number of network frames dropped from the backends.
+    /// Returns the number of network frames dropped from the backends, and
+    /// the number of vsock connections closed.
     pub fn reset_to(
         &self,
         states: &DeviceStates<MMIODeviceState>,
         mem: &GuestMemoryMmap,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, usize), String> {
         let mut dropped = 0;
+        let mut closed = 0;
         self.for_each_virtio_mmio_device(|dtype, devid, device| {
             let mut transport = device.inner.lock().expect("Poisoned lock");
             let transport_state = {
@@ -772,13 +774,28 @@ impl MMIOVirtioDevices {
                             .map_err(|err| format!("net {devid}: {err}"))?;
                         state.transport_state.transport_state.clone()
                     }
+                    VirtioDeviceType::Vsock => {
+                        let state = states
+                            .vsock_device
+                            .as_ref()
+                            .filter(|s| &s.device_id == devid)
+                            .ok_or_else(|| format!("no saved state for vsock {devid}"))?;
+                        let vsock = locked
+                            .as_mut_any()
+                            .downcast_mut::<Vsock<VsockUnixBackend>>()
+                            .unwrap();
+                        closed += vsock
+                            .reset_to_state(&state.device_state.frontend, mem)
+                            .map_err(|err| format!("vsock {devid}: {err}"))?;
+                        state.transport_state.transport_state.clone()
+                    }
                     other => return Err(format!("{other:?} devices cannot be reset in place")),
                 }
             };
             transport.reset_to_state(&transport_state);
             Ok(())
         })?;
-        Ok(dropped)
+        Ok((dropped, closed))
     }
 }
 

@@ -116,6 +116,10 @@ impl VsockBackend for TestBackend {
 
     fn reset(&mut self) {}
 
+    fn drop_connections(&mut self) -> usize {
+        0
+    }
+
     fn metrics(&self) -> Arc<VsockDeviceMetrics> {
         self.metrics.clone()
     }

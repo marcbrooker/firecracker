@@ -335,6 +335,31 @@ impl VsockBackend for VsockMuxer {
         self.local_port_last = (1u32 << 30) - 1;
     }
 
+    fn drop_connections(&mut self) -> usize {
+        // Closing a connection's host socket (by dropping it) is how its peer learns
+        // it is gone; the guest's side went back with guest memory, so there is no
+        // RST to send. `local_port_last` keeps counting up, so a new host-initiated
+        // connection never reuses a port a dropped one had.
+        let keys: Vec<ConnMapKey> = self.conn_map.keys().copied().collect();
+        let mut dropped = keys.len();
+        for key in keys {
+            self.remove_connection(key);
+        }
+        let waiting: Vec<RawFd> = self
+            .listener_map
+            .iter()
+            .filter(|(_, l)| matches!(l, EpollListener::LocalStream(_)))
+            .map(|(fd, _)| *fd)
+            .collect();
+        dropped += waiting.len();
+        for fd in waiting {
+            self.remove_listener(fd);
+        }
+        self.rxq = MuxerRxQ::new();
+        self.killq = MuxerKillQ::new();
+        dropped
+    }
+
     fn metrics(&self) -> Arc<VsockDeviceMetrics> {
         self.metrics.clone()
     }
@@ -2036,6 +2061,36 @@ mod tests {
             Some(EpollListener::LocalStream(_))
         ));
         assert_socket_open(&mut newest);
+    }
+
+    #[test]
+    fn test_drop_connections_keeps_accepting() {
+        // An established connection with data queued for the guest, and a host
+        // socket that has not sent CONNECT yet.
+        let mut ctx = MuxerTestContext::new("drop_connections");
+        let (mut stream, local_port) = ctx.local_connect(1025);
+        stream.write_all(&[1, 2, 3]).unwrap();
+        ctx.notify_muxer();
+        assert!(ctx.muxer.has_pending_rx());
+        let (mut waiting, _) = ctx.pending_connect();
+
+        assert_eq!(ctx.muxer.drop_connections(), 2);
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert!(ctx.muxer.pending_connections.is_empty());
+        assert!(!ctx.muxer.has_pending_rx());
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
+        // Closed with our 3 bytes unread, so the host sees a reset, not an EOF.
+        assert_eq!(
+            stream.read(&mut [0u8; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert_socket_closed(&mut waiting);
+
+        // Still listening, with no reactivation, and the next host-initiated
+        // connection gets a new local port.
+        let (_stream, next_port) = ctx.local_connect(1025);
+        assert_ne!(next_port, local_port);
+        assert_eq!(ctx.muxer.conn_map.len(), 1);
     }
 
     #[test]

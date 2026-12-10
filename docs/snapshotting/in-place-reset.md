@@ -56,6 +56,18 @@ curl --unix-socket /tmp/firecracker.socket -X PUT \
 - Puts each virtio device's queues, negotiated features and MMIO transport
   registers back. Frames waiting on a network device's tap are dropped (at most
   4,096 per reset).
+- Closes every vsock connection, and every host socket still waiting for its
+  `CONNECT` to be answered; the host end sees the socket close
+  (`closed_vsock_connections` in the response counts them). The guest's side of
+  them went back with its memory. The vsock device keeps listening for new host
+  connections, and host-side port numbers keep counting up, so none is reused.
+  - Like a snapshot, the mark sends the guest a vsock transport reset, which
+    closes the connections the guest had then, also in the microVM that keeps
+    running after the mark. Every reset returns the guest to that point, with
+    the reset not yet acknowledged, so after each reset the guest acknowledges
+    it again and starts with no connections.
+  - Until the guest acknowledges it, data from the host waits. Data from the
+    guest does not, so a guest that connects to the host does not wait for it.
 - Sets every vCPU register back, timer counters included, so the guest clock
   goes back too, and restores the interrupt controller. Every interrupt's
   enable, pending and active bits are cleared before the saved ones are written:
@@ -125,8 +137,8 @@ time, and costs extra copying when the pages it writes keep moving.
 ## Limits
 
 - aarch64 only.
-- Only MMIO virtio-block (Sync engine, one queue, no worker threads) and
-  virtio-net devices. The mark is refused with any other device.
+- Only MMIO virtio-block (Sync engine, one queue, no worker threads), virtio-net
+  and virtio-vsock devices. The mark is refused with any other device.
 - The serial console, RTC and GPIO keep their state across a reset.
 - VMGenID is not changed, so the guest is not told it went back. Every reset
   starts the guest from the same RNG state, as restoring one snapshot many times

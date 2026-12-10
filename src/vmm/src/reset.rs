@@ -16,7 +16,7 @@
 //!   drive changed in a way the write log does not cover);
 //! - puts every virtio device's queues, features and transport registers
 //!   back, drops RX buffers taken from the guest and frames waiting in the
-//!   network backends;
+//!   network backends, and closes every vsock connection;
 //! - sets every vCPU's registers (timer counters included, so the guest
 //!   clock goes back too) and the GIC state back.
 //!
@@ -25,7 +25,7 @@
 //! number of times from one mark.
 //!
 //! Limits: aarch64 only; dirty page tracking must be on; MMIO virtio-block
-//! (Sync engine, one queue, no worker threads) and virtio-net only; the
+//! (Sync engine, one queue, no worker threads), virtio-net and vsock only; the
 //! serial, RTC and GPIO devices keep their state, and so does VMGenID, so
 //! the guest is not told it went back. After a reset the dirty tracking is
 //! as it was at the mark, so a diff snapshot taken later is relative to the
@@ -84,6 +84,8 @@ pub struct ResetStats {
     pub pages: u64,
     /// Network frames dropped from the backends.
     pub dropped_frames: u64,
+    /// Vsock connections (and host sockets waiting to connect) closed.
+    pub closed_vsock_connections: u64,
     /// Time spent on guest memory, microseconds.
     pub memory_us: u64,
     /// Bytes of drive data copied back (whole-file reflinks not counted).
@@ -587,10 +589,12 @@ impl Vmm {
 
         // Devices, vCPUs, interrupt controller.
         let t2 = Instant::now();
-        stats.dropped_frames = self
+        let (frames, conns) = self
             .device_manager
             .reset_virtio_to(&rp.state.device_states, kvm_vm.guest_memory())
-            .map_err(err)? as u64;
+            .map_err(err)?;
+        stats.dropped_frames = frames as u64;
+        stats.closed_vsock_connections = conns as u64;
         kvm_vm.reset_vcpus(&rp.vcpus)?;
         #[cfg(target_arch = "aarch64")]
         {

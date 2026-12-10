@@ -199,6 +199,12 @@ pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {
     /// from the poll set.
     fn reset(&mut self);
 
+    /// Drop every connection, and every host socket still waiting to connect, for an
+    /// in-place reset of the VM (`crate::reset`): the guest's side of them is gone with
+    /// its memory. Unlike [`Self::reset`], the backend stays active and keeps accepting
+    /// new host connections. Returns how many connections and waiting sockets it closed.
+    fn drop_connections(&mut self) -> usize;
+
     /// Metrics instance shared by the device, the backend and its connections.
     fn metrics(&self) -> Arc<VsockDeviceMetrics>;
 }

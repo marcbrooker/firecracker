@@ -29,8 +29,9 @@ Commits da231d9ab, fdf2cbd27, 14a25bf38, 44040ef97. Experimental, aarch64 only.
 `PUT /snapshot/reset-mark` and `PUT /snapshot/reset` put a paused microVM back
 to a marked point without starting a new process or loading a snapshot. A reset
 copies back only the guest pages and drive ranges written since the mark, and
-puts the vCPUs, the interrupt controller and the virtio-block and virtio-net
-devices back in place. The KVM VM, its memory slots and the vCPU threads stay.
+puts the vCPUs, the interrupt controller and the virtio-block, virtio-net and
+vsock devices back in place (vsock connections are closed). The KVM VM, its
+memory slots and the vCPU threads stay.
 
 - **What the mark keeps.** The mark copies only the guest pages it cannot get
   back another way, found from `/proc/self/pagemap`. For a microVM restored with
