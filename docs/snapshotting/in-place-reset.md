@@ -50,7 +50,12 @@ curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
   registers back. Frames waiting on a network device's tap are dropped (at most
   4,096 per reset).
 - Sets every vCPU register back, timer counters included, so the guest clock
-  goes back too, and restores the interrupt controller.
+  goes back too, and restores the interrupt controller. Every interrupt's
+  enable, pending and active bits are cleared before the saved ones are written:
+  these registers are set and cleared through separate write-one-to-set and
+  write-one-to-clear registers, so writing the saved state alone would keep an
+  interrupt the guest was handling when paused active, and the guest would never
+  see that line again.
 
 The KVM VM, its memory slots, vCPU threads, irqfds and ioeventfds stay as they
 are, which is where most of a snapshot restore's time goes.

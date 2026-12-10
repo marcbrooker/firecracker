@@ -126,6 +126,20 @@ pub(crate) fn set_dist_regs(fd: &DeviceFd, state: &[GicRegState<u32>]) -> Result
     DistRegEngine::set_regs_data(fd, Box::new(VGIC_DIST_REGS.iter()), state, 0)
 }
 
+/// Disable every SPI and clear its pending and active state. The clear
+/// registers are write-one-to-clear, so [`set_dist_regs`] alone leaves set
+/// any bit that is set now and clear in the state; on a live GIC (an
+/// in-place reset) run this first.
+pub(crate) fn clear_dist_irqs(fd: &DeviceFd) -> Result<(), GicError> {
+    for reg in [&GICD_ICENABLER, &GICD_ICPENDR, &GICD_ICACTIVER] {
+        let ones = GicRegState {
+            chunks: vec![u32::MAX; reg.iter::<u32>().count()],
+        };
+        DistRegEngine::set_reg_data(fd, reg, &ones, 0)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]

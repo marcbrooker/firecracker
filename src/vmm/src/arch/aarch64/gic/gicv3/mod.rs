@@ -123,6 +123,7 @@ impl GICv3 {
         };
         its.set_device_attr(&attr)
             .map_err(|err| GicError::DeviceAttribute(err, true, attr.group))?;
+        regs::clear_irq_state(&self.fd, mpidrs)?;
         regs::restore_state(&self.fd, its, mpidrs, state)
     }
 

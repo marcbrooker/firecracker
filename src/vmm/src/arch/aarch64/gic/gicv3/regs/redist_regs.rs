@@ -83,6 +83,18 @@ pub(crate) fn set_redist_regs(
     RedistRegEngine::set_regs_data(fd, redist_regs(), data, mpidr)
 }
 
+/// Disable every SGI and PPI of the vCPU `mpidr` and clear its pending and
+/// active state; see `dist_regs::clear_dist_irqs`.
+pub(crate) fn clear_redist_irqs(fd: &DeviceFd, mpidr: u64) -> Result<(), GicError> {
+    let ones = GicRegState {
+        chunks: vec![u32::MAX],
+    };
+    for reg in [&GICR_ICENABLER0, &GICR_ICPENDR0, &GICR_ICACTIVER0] {
+        RedistRegEngine::set_reg_data(fd, reg, &ones, mpidr)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]

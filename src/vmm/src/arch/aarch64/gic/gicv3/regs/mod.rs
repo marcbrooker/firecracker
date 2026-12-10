@@ -40,6 +40,18 @@ pub fn save_state(
     })
 }
 
+/// Disable and clear the pending and active state of every SGI, PPI and SPI,
+/// so that [`restore_state`] on a GIC that has run (an in-place reset) does
+/// not keep interrupts the state has inactive: an interrupt the guest was
+/// handling when paused would otherwise stay active, and its line dead.
+pub fn clear_irq_state(gic_device: &DeviceFd, mpidrs: &[u64]) -> Result<(), GicError> {
+    dist_regs::clear_dist_irqs(gic_device)?;
+    for mpidr in mpidrs {
+        redist_regs::clear_redist_irqs(gic_device, *mpidr)?;
+    }
+    Ok(())
+}
+
 /// Restore the state of the GIC device.
 pub fn restore_state(
     gic_device: &DeviceFd,
@@ -118,5 +130,49 @@ mod tests {
         assert_eq!(vm_state.dist.len(), 12);
         restore_state(gic_fd, its_fd, &mpidr, &vm_state).unwrap();
         restore_state(gic_fd, its_fd, &[1, 2], &vm_state).unwrap_err();
+    }
+
+    #[test]
+    fn test_clear_irq_state_then_restore_drops_active_spi() {
+        let kvm = Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let _vcpu = vm.create_vcpu(0).unwrap();
+        let gic = create_gic(&vm, 1, Some(GICVersion::GICV3)).expect("Cannot create gic");
+        let gic_fd = gic.device_fd();
+        let its_fd = gic.its_fd().unwrap();
+        let mpidr = vec![0];
+        let state = save_state(gic_fd, its_fd, &mpidr).unwrap();
+
+        // Make SPI 34 active and pending, as if the guest was handling it.
+        let gicd_isactiver_spi = 0x0300u64 + 4;
+        let gicd_ispendr_spi = 0x0200u64 + 4;
+        let access = |off: u64, val: &u32, set: bool| {
+            let mut attr = kvm_bindings::kvm_device_attr {
+                group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+                attr: off,
+                addr: val as *const u32 as u64,
+                flags: 0,
+            };
+            if set {
+                gic_fd.set_device_attr(&attr).unwrap();
+            } else {
+                unsafe { gic_fd.get_device_attr(&mut attr).unwrap() };
+            }
+        };
+        access(gicd_isactiver_spi, &0b100, true);
+        access(gicd_ispendr_spi, &0b100, true);
+
+        // Writing the saved state alone leaves the bits set.
+        restore_state(gic_fd, its_fd, &mpidr, &state).unwrap();
+        let active = 0u32;
+        access(gicd_isactiver_spi, &active, false);
+        assert_eq!(active, 0b100);
+
+        clear_irq_state(gic_fd, &mpidr).unwrap();
+        restore_state(gic_fd, its_fd, &mpidr, &state).unwrap();
+        let (active, pending) = (0u32, 0u32);
+        access(gicd_isactiver_spi, &active, false);
+        access(gicd_ispendr_spi, &pending, false);
+        assert_eq!((active, pending), (0, 0));
     }
 }
