@@ -11,7 +11,8 @@ fuzzing.
 
 ## API
 
-Both requests need the microVM to be paused.
+Both requests need the microVM to be paused, except a reset with
+`{"resume_vm": true}`.
 
 - `PUT /snapshot/reset-mark` records the reset point: the vCPU, interrupt
   controller and device state, guest memory (see
@@ -20,7 +21,10 @@ Both requests need the microVM to be paused.
   reflinks, as XFS and btrfs do). A later mark replaces it.
 - `PUT /snapshot/reset` puts the microVM back to the reset point. It stays
   paused. The response reports how many guest pages were copied back and how
-  long each part took.
+  long each part took. With `{"resume_vm": true}` the microVM may be running:
+  Firecracker pauses it first, resets it and resumes it, so one request does a
+  whole cycle (about 0.3 ms less than three). If the reset fails it stays
+  paused.
 
 ```bash
 curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
@@ -36,6 +40,9 @@ curl --unix-socket /tmp/firecracker.socket -X PUT \
     'http://localhost/snapshot/reset' -d '{}'
 curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
     -d '{"state": "Resumed"}'
+# ... or, the same in one request:
+curl --unix-socket /tmp/firecracker.socket -X PUT \
+    'http://localhost/snapshot/reset' -d '{"resume_vm": true}'
 ```
 
 ## What a reset does
@@ -56,6 +63,16 @@ curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
   write-one-to-clear registers, so writing the saved state alone would keep an
   interrupt the guest was handling when paused active, and the guest would never
   see that line again.
+  - Registers the guest cannot change are not set: the ID and cache-type
+    registers, the CCSIDR values and the firmware pseudo-registers (84 of 257 on
+    a Graviton host).
+  - The ITS is reset and its tables read back from guest memory only if its
+    registers differ from the mark's. A reset needs the MMIO transport, so no
+    device issues MSIs, and a guest that has consumed no ITS command since the
+    mark has not changed its mappings. Its command queue offsets wrap only after
+    a whole queue of commands, so a guest that issues exactly a multiple of the
+    queue's length of commands between mark and reset keeps the mappings it
+    made.
 
 The KVM VM, its memory slots, vCPU threads, irqfds and ioeventfds stay as they
 are, which is where most of a snapshot restore's time goes.

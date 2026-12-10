@@ -61,7 +61,8 @@ run the workload":
   reflink copy of the drive and no dirty tracking; with the UFFD backend,
   `uffd_layered_handler` is started too.
 - **reset**: one microVM, restored once (File backend; UFFD for the refetch row)
-  and marked, is reset each cycle.
+  and marked, is reset each cycle with one `PUT /snapshot/reset`
+  `{"resume_vm": true}` request.
 
 Workloads: **noop** (`true`); **web** (100 small GETs and one 1 MiB GET with
 `curl` against the server in the snapshot); **sqlite** (a Python start, an
@@ -71,37 +72,70 @@ console. Medians:
 
 | workload | config              | back to snapshot | workload (in guest) | cycle       | CPU      | PSS     |
 | -------- | ------------------- | ---------------- | ------------------- | ----------- | -------- | ------- |
-| noop     | restore, File       | 4.6 ms           | 1.3 ms              | 13.2 ms     | 12.0 ms  | 46 MiB  |
-|          | restore, UFFD       | 7.2 ms           | 2.3 ms              | 27.4 ms     | 24.6 ms  | 58 MiB  |
-|          | reset               | 1.4 ms           | 1.0 ms              | 7.1 ms      | 6.8 ms   | 52 MiB  |
-|          | reset, hot pages    | 1.3 ms           | 0.8 ms              | **6.0 ms**  | 5.8 ms   | 52 MiB  |
-|          | reset, UFFD refetch | 1.4 ms           | 1.0 ms              | 7.1 ms      | 6.7 ms   | 62 MiB  |
-| web      | restore, File       | 5.7 ms           | 108.4 ms            | 122.4 ms    | 122.9 ms | 82 MiB  |
-|          | restore, UFFD       | 7.4 ms           | 150.7 ms            | 176.6 ms    | 174.2 ms | 116 MiB |
-|          | reset               | 2.4 ms           | 95.2 ms             | 103.4 ms    | 105.4 ms | 106 MiB |
-|          | reset, hot pages    | 2.8 ms           | 87.7 ms             | **95.5 ms** | 97.8 ms  | 106 MiB |
-|          | reset, UFFD refetch | 2.2 ms           | 106.1 ms            | 114.2 ms    | 116.4 ms | 134 MiB |
-| sqlite   | restore, File       | 5.7 ms           | 76.7 ms             | 92.9 ms     | 93.0 ms  | 61 MiB  |
-|          | restore, UFFD       | 7.8 ms           | 99.2 ms             | 127.4 ms    | 125.5 ms | 88 MiB  |
-|          | reset               | 2.0 ms           | 68.6 ms             | 78.3 ms     | 80.3 ms  | 81 MiB  |
-|          | reset, hot pages    | 2.1 ms           | 61.5 ms             | **70.8 ms** | 72.5 ms  | 81 MiB  |
-|          | reset, UFFD refetch | 1.8 ms           | 67.7 ms             | 76.9 ms     | 78.8 ms  | 100 MiB |
+| noop     | restore, File       | 4.8 ms           | 1.3 ms              | 13.4 ms     | 11.9 ms  | 46 MiB  |
+|          | restore, UFFD       | 6.9 ms           | 2.3 ms              | 27.9 ms     | 25.4 ms  | 58 MiB  |
+|          | reset               | 0.8 ms           | 1.0 ms              | 6.6 ms      | 6.3 ms   | 52 MiB  |
+|          | reset, hot pages    | 0.8 ms           | 0.8 ms              | **5.4 ms**  | 5.4 ms   | 52 MiB  |
+|          | reset, UFFD refetch | 0.8 ms           | 1.0 ms              | 6.6 ms      | 6.4 ms   | 63 MiB  |
+| web      | restore, File       | 5.6 ms           | 106.6 ms            | 120.3 ms    | 120.7 ms | 81 MiB  |
+|          | restore, UFFD       | 7.7 ms           | 149.0 ms            | 175.2 ms    | 172.8 ms | 116 MiB |
+|          | reset               | 1.8 ms           | 95.4 ms             | 102.6 ms    | 105.0 ms | 105 MiB |
+|          | reset, hot pages    | 2.3 ms           | 84.6 ms             | **91.9 ms** | 94.1 ms  | 106 MiB |
+|          | reset, UFFD refetch | 1.6 ms           | 94.8 ms             | 102.0 ms    | 104.3 ms | 135 MiB |
+| sqlite   | restore, File       | 5.7 ms           | 75.7 ms             | 91.7 ms     | 92.0 ms  | 61 MiB  |
+|          | restore, UFFD       | 7.6 ms           | 97.5 ms             | 126.9 ms    | 125.1 ms | 88 MiB  |
+|          | reset               | 1.3 ms           | 67.5 ms             | 76.4 ms     | 78.5 ms  | 80 MiB  |
+|          | reset, hot pages    | 1.5 ms           | 62.8 ms             | **71.3 ms** | 73.6 ms  | 81 MiB  |
+|          | reset, UFFD refetch | 1.3 ms           | 67.4 ms             | 76.6 ms     | 78.6 ms  | 100 MiB |
 
-- Getting back to the snapshot takes 1.3-2.8 ms with a reset and 4.6-5.7 ms with
+- Getting back to the snapshot takes 0.8-2.3 ms with a reset and 4.8-5.7 ms with
   a File restore.
 - Most of the gain is in the workload: a fresh restore pays a first-touch fault
-  on every page the workload uses. The workload runs 12-20% faster after a reset
-  and 20-24% faster after a hot-page reset.
-- Per cycle, reset is about 2x faster on noop and 16% faster on web and sqlite;
-  hot-page reset is 22-24% faster. CPU per cycle falls by about as much.
+  on every page the workload uses. The workload runs about 11% faster after a
+  reset and 17-21% faster after a hot-page reset.
+- Per cycle, reset is 2.0x faster on noop (2.5x with hot pages) and 15-17%
+  faster on web and sqlite; hot-page reset is 22-24% faster. CPU per cycle falls
+  by about as much.
 - Restoring through UFFD is the slowest, because every first touch goes through
   the handler.
-- A reset microVM uses 6-25 MiB more PSS than a fresh File restore: its copy of
+- A reset microVM uses 6-24 MiB more PSS than a fresh File restore: its copy of
   the pages written before the mark, and the pages it keeps resident.
-- Not yet understood: the UFFD-refetch reset runs the web workload about 11 ms
-  slower than the File-based reset.
+- The UFFD-refetch reset now runs the web workload as fast as the File-based
+  reset. An earlier run measured it about 11 ms slower; the gap was not
+  investigated and has not come back.
 - Restore cycles leave out tearing down the previous Firecracker process, which
   slightly favours restore.
+
+### Where a reset's time goes
+
+The same snapshot, one microVM restored (File) and marked, 30 measured cycles
+per row; host-timed medians of the reset cycle alone (the workload not
+included). "3 requests" is pause, reset, resume; "1 request" is
+`{"resume_vm": true}`. "Machine state" is the part of the reset that sets the
+vCPUs, the interrupt controller and the virtio devices back, as Firecracker
+reports it.
+
+| workload | mode      | cycle before | cycle, 3 requests | cycle, 1 request | machine state   |
+| -------- | --------- | ------------ | ----------------- | ---------------- | --------------- |
+| noop     | plain     | 1.19 ms      | 0.89 ms           | **0.67 ms**      | 0.59 -> 0.31 ms |
+|          | hot pages | 1.10 ms      | 0.82 ms           | **0.59 ms**      | 0.58 -> 0.30 ms |
+| web      | plain     | 2.34 ms      | 2.11 ms           | **1.72 ms**      | 0.62 -> 0.34 ms |
+|          | hot pages | 2.73 ms      | 2.39 ms           | **2.13 ms**      | 0.62 -> 0.34 ms |
+| sqlite   | plain     | 1.83 ms      | 1.56 ms           | **1.30 ms**      | 0.61 -> 0.33 ms |
+|          | hot pages | 1.98 ms      | 1.70 ms           | **1.48 ms**      | 0.60 -> 0.33 ms |
+
+- The machine-state step halved. Of its 0.6 ms, about 0.23 ms was KVM reading
+  the ITS tables back from guest memory, now skipped when the guest has not
+  touched the ITS; and 84 of 257 vCPU registers, which the guest cannot change,
+  are no longer set (about 0.05 ms).
+- One request instead of three saves 0.22-0.39 ms of HTTP round trips.
+- What is left: copying guest pages back (about 0.25 us a page, 0.7-1.2 ms on
+  web and sqlite), the distributor registers (about 0.16 ms, 192 of them
+  interrupt routing), the remaining vCPU registers (about 0.11 ms) and the
+  request itself (about 0.15 ms).
+- Hot pages make the reset itself slower on web and sqlite: comparing a hot page
+  costs more than the write-protect fault it saves. They still win per cycle,
+  because the workload runs faster without those faults.
 
 ### What a mark costs in memory
 
