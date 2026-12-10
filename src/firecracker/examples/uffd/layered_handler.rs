@@ -62,9 +62,14 @@ fn main() {
                             deferred_events.push(event);
                         }
                     }
-                    userfaultfd::Event::Remove { start, end } => {
-                        uffd_handler.unregister_range(start, end)
-                    }
+                    // Keep the range registered: the next fault on a removed
+                    // page is served from the layers again. That is what an
+                    // in-place reset with `uffd_refetch` needs (it removes
+                    // pages to send them back to the snapshot). For balloon
+                    // removes it hands the guest snapshot data where it expects
+                    // zeros, which a guest kernel zeroing the pages it hands out
+                    // does not notice; see on_demand_handler.rs.
+                    userfaultfd::Event::Remove { .. } => (),
                     _ => panic!("Unexpected event on userfaultfd"),
                 }
             }

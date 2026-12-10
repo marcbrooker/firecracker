@@ -49,6 +49,13 @@ pub struct MarkParams {
     /// manual dirty-log protection for the rest of this VM's life.
     #[serde(default)]
     pub hot_pages: bool,
+    /// The userfaultfd handler serving guest memory serves a page from the
+    /// snapshot again after Firecracker removes it (`UFFD_EVENT_REMOVE`).
+    /// The mark then copies only the pages the handler has served, and a
+    /// reset gives the others back with `MADV_DONTNEED` instead of copying
+    /// them. Without it the mark reads, and so loads, all of guest memory.
+    #[serde(default)]
+    pub uffd_refetch: bool,
 }
 
 /// Parameters of `PUT /snapshot/reset` (an in-place reset, `crate::reset`).

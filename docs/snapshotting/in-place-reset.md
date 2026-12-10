@@ -69,8 +69,22 @@ The mark copies only the guest pages it cannot get back another way, found from
   the restored microVM already needs: do not write a new snapshot into it.
 - **Booted microVM.** A page the guest never touched reads as zero, so only the
   pages present (or swapped out) are copied.
-- **Otherwise** (UFFD, shared memfd or hugetlbfs memory, or no access to
-  `/proc/self/pagemap`), all of guest memory is copied.
+- **Restored with the UFFD backend**, when the page fault handler serves a page
+  from the snapshot again after Firecracker removes it, and the mark is given
+  `{"uffd_refetch": true}`. The mark copies only the pages the handler has
+  served. A reset hands the other written pages back with `MADV_DONTNEED`, and
+  the guest's next access faults them in from the snapshot again. Each such
+  `madvise` waits for the handler to read its `UFFD_EVENT_REMOVE`.
+  `uffd_layered_handler` behaves this way; the documented contract for balloon
+  removes (serve zeros afterwards) does not, so do not set `uffd_refetch` with a
+  handler that follows it, or the reset hands the guest zeros.
+- **Otherwise** (UFFD without `uffd_refetch`, shared memfd or hugetlbfs memory,
+  or no access to `/proc/self/pagemap`), all of guest memory is read, which
+  under UFFD loads every page from the handler.
+
+In every case a copied page that is all zero is recorded as zero instead of
+kept, and a reset puts back runs of contiguous pages from the same source in one
+copy.
 
 A 512 MiB guest, marked after booting and writing 32 MiB, costs 78 MiB of
 private memory at the mark instead of 512 MiB; restored from a snapshot and
@@ -94,7 +108,7 @@ time, and costs extra copying when the pages it writes keep moving.
 - VMGenID is not changed, so the guest is not told it went back. Every reset
   starts the guest from the same RNG state, as restoring one snapshot many times
   does (see [random for clones](random-for-clones.md)).
-- With UFFD, shared memfd or hugetlbfs memory, the mark copies all of guest
-  memory, and under UFFD reading it loads every page from the handler.
+- With UFFD (unless `uffd_refetch`), shared memfd or hugetlbfs memory, the mark
+  reads all of guest memory, and under UFFD that loads every page.
 - `PUT /snapshot/reset` can write the pages it copied back to a file
   (`dirty_bitmap_path`), for measuring how stable a workload's dirty set is.

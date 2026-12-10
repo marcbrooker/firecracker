@@ -599,7 +599,10 @@ mod tests {
             parse_put_snapshot(&Body::new(r#"{"hot_pages": true}"#), Some("reset-mark"))
                 .unwrap()
                 .eq(&ParsedRequest::new_sync(VmmAction::MarkResetPoint(
-                    MarkParams { hot_pages: true }
+                    MarkParams {
+                        hot_pages: true,
+                        uffd_refetch: false
+                    }
                 )))
         );
         assert!(

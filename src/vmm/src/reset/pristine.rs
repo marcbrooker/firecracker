@@ -6,7 +6,7 @@
 //! Copying all of guest memory at the mark costs a private copy the size of
 //! the guest, and reading it forces every untouched page in. Most pages
 //! need no copy: the mark reads `/proc/self/pagemap` and copies only the
-//! pages the guest's mapping holds privately.
+//! pages it cannot get back another way.
 //!
 //! - Memory restored from a snapshot file with the File backend is a
 //!   `MAP_PRIVATE` mapping of that file. A page the guest has not written
@@ -17,8 +17,16 @@
 //!   guest's own mapping already needs.
 //! - Anonymous memory (a booted microVM): a page that was never touched reads
 //!   as zero, so only the pages present (or swapped out) are copied.
-//! - Everything else (shared memfd, hugetlbfs, UFFD, no pagemap access) is
-//!   copied in full, as before.
+//! - Memory served by a userfaultfd handler, when the handler serves a page
+//!   from the snapshot again after Firecracker removes it
+//!   (`MarkParams::uffd_refetch`): a page the handler has not served yet is
+//!   not copied. A reset hands such a page back to the handler with
+//!   `MADV_DONTNEED`, and the guest's next access faults it in from the
+//!   snapshot again.
+//! - Everything else (shared memfd, hugetlbfs, UFFD without refetch, no
+//!   pagemap access) is copied in full.
+//!
+//! A copied page that is all zero is recorded as zero instead of kept.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -38,16 +46,29 @@ const PM_SWAP: u64 = 1 << 62;
 const PM_FILE: u64 = 1 << 61;
 /// `index` value for a page that comes from the region's base, not a copy.
 const FROM_BASE: u32 = u32::MAX;
+/// `index` value for a page that was all zero at the mark.
+const ZERO_PAGE: u32 = u32::MAX - 1;
+
+/// How guest memory served by a userfaultfd handler is captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UffdMode {
+    /// No userfaultfd.
+    None,
+    /// Copy everything: the handler does not serve a removed page again.
+    CopyAll,
+    /// Copy only the pages the handler has served; give the others back.
+    Refetch,
+}
 
 /// Where pages that were not copied at the mark come from.
 #[derive(Debug)]
 enum Base {
-    /// Every page was copied.
-    None,
     /// The page reads as zero.
     Zero,
     /// A read-only shared mapping of the snapshot file region.
     File(ReadOnlyMap),
+    /// The userfaultfd handler, after the page is removed.
+    Uffd,
 }
 
 /// A read-only `MAP_SHARED` mapping, unmapped on drop.
@@ -97,13 +118,25 @@ impl Drop for ReadOnlyMap {
     }
 }
 
+/// Where a run of pages goes back to (see [`Pristine::run`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Source<'a> {
+    /// These bytes: the run's pages, contiguous.
+    Bytes(&'a [u8]),
+    /// All zero.
+    Zero,
+    /// Hand the pages back to the userfaultfd handler (`MADV_DONTNEED`).
+    Refetch,
+}
+
 /// One guest memory region as it was at the mark.
 #[derive(Debug)]
 pub(crate) struct Pristine {
     page: usize,
     /// The pages copied at the mark, `page` bytes each.
     copies: Vec<u8>,
-    /// Per page of the region: its index in `copies`, or `FROM_BASE`.
+    /// Per page of the region: its index in `copies`, `FROM_BASE` or
+    /// `ZERO_PAGE`.
     index: Vec<u32>,
     base: Base,
     zero: Vec<u8>,
@@ -115,23 +148,27 @@ enum Backing<'a> {
     PrivateFile(&'a File, u64),
     /// `MAP_PRIVATE` anonymous.
     Anonymous,
+    /// `MAP_PRIVATE` anonymous, served by a handler that refetches.
+    Uffd,
     /// Anything else: copy everything.
     Other,
 }
 
-fn backing(region: &GuestRegionMmapExt, uffd: bool) -> Backing<'_> {
+fn backing(region: &GuestRegionMmapExt, uffd: UffdMode) -> Backing<'_> {
     let flags = region.inner.flags();
     let page = host_page_size();
-    if uffd
+    if uffd == UffdMode::CopyAll
         || flags & libc::MAP_PRIVATE == 0
         || flags & libc::MAP_HUGETLB != 0
         || !u64_to_usize(region.len()).is_multiple_of(page)
     {
         return Backing::Other;
     }
-    match region.inner.file_offset() {
-        Some(fo) => Backing::PrivateFile(fo.file(), fo.start()),
-        None => Backing::Anonymous,
+    match (region.inner.file_offset(), uffd) {
+        (None, UffdMode::Refetch) => Backing::Uffd,
+        (Some(_), UffdMode::Refetch) => Backing::Other,
+        (Some(fo), _) => Backing::PrivateFile(fo.file(), fo.start()),
+        (None, _) => Backing::Anonymous,
     }
 }
 
@@ -149,22 +186,35 @@ fn pagemap(addr: usize, npages: usize) -> std::io::Result<Vec<u64>> {
         .collect())
 }
 
+/// Whether the `len` bytes at `ptr` are all zero.
+///
+/// # Safety
+///
+/// `ptr` must be valid for reads of `len` bytes, 8-byte aligned, and `len` a
+/// multiple of 8.
+unsafe fn is_zero(ptr: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's contract.
+    let words = unsafe { std::slice::from_raw_parts(ptr.cast::<u64>(), len / 8) };
+    words.iter().all(|w| *w == 0)
+}
+
 impl Pristine {
     /// Record `region` as it is now. The vCPUs must be paused and device
-    /// emulation stopped. `uffd`: guest memory is served by a userfaultfd
-    /// handler, so an absent page is not known to be zero or the file's.
-    pub(crate) fn capture(region: &GuestRegionMmapExt, uffd: bool) -> Self {
+    /// emulation stopped.
+    pub(crate) fn capture(region: &GuestRegionMmapExt, uffd: UffdMode) -> Self {
         let page = host_page_size();
         let npages = u64_to_usize(region.len()) / page;
         let mut out = Pristine {
             page,
             copies: Vec::new(),
             index: vec![FROM_BASE; npages],
-            base: Base::None,
+            base: Base::Zero,
             zero: vec![0; page],
         };
         let base_ptr = region.inner.as_ptr() as usize;
-        let entries = match backing(region, uffd) {
+        let present = |e: &u64| e & (PM_PRESENT | PM_SWAP) != 0;
+        // Which pages to copy; `None` copies them all.
+        let copy: Option<Vec<bool>> = match backing(region, uffd) {
             Backing::Other => None,
             Backing::PrivateFile(file, offset) => {
                 match (
@@ -173,39 +223,50 @@ impl Pristine {
                 ) {
                     (Ok(map), Ok(entries)) => {
                         out.base = Base::File(map);
-                        // Copy the pages the guest holds privately; the
-                        // rest still read from the file.
+                        // The pages the guest holds privately; the rest still
+                        // read from the file.
                         Some(
                             entries
                                 .iter()
-                                .map(|e| e & (PM_PRESENT | PM_SWAP) != 0 && e & PM_FILE == 0)
-                                .collect::<Vec<_>>(),
+                                .map(|e| present(e) && e & PM_FILE == 0)
+                                .collect(),
                         )
                     }
                     _ => None,
                 }
             }
-            Backing::Anonymous => pagemap(base_ptr, npages).ok().map(|entries| {
-                out.base = Base::Zero;
-                entries
-                    .iter()
-                    .map(|e| e & (PM_PRESENT | PM_SWAP) != 0)
-                    .collect()
+            Backing::Anonymous => pagemap(base_ptr, npages)
+                .ok()
+                .map(|entries| entries.iter().map(present).collect()),
+            Backing::Uffd => pagemap(base_ptr, npages).ok().map(|entries| {
+                out.base = Base::Uffd;
+                entries.iter().map(present).collect()
             }),
         };
-        let copy = |p: usize| entries.as_ref().is_none_or(|e| e[p]);
-        let ncopies = (0..npages).filter(|p| copy(*p)).count();
+        let wanted = |p: usize| copy.as_ref().is_none_or(|c| c[p]);
+        let ncopies = (0..npages).filter(|p| wanted(*p)).count();
+        // Untouched capacity is never written, so it costs no memory.
         out.copies = vec![0u8; ncopies * page];
         let mut next = 0usize;
         for (i, (slot, plugged)) in region.slots().enumerate() {
             let first = i * region.slot_size / page;
             let src = slot.slice.ptr_guard().as_ptr();
             for p in 0..slot.slice.len() / page {
-                if !plugged || !copy(first + p) {
+                if !plugged {
+                    // Unplugged memory reads as zero.
+                    out.index[first + p] = ZERO_PAGE;
                     continue;
                 }
-                // SAFETY: `p * page + page` is within the slot, and `copies`
-                // has room for page `next`; the guest is paused.
+                if !wanted(first + p) {
+                    continue;
+                }
+                // SAFETY: page `p` is within the slot, page aligned, and the
+                // guest is paused.
+                if unsafe { is_zero(src.add(p * page), page) } {
+                    out.index[first + p] = ZERO_PAGE;
+                    continue;
+                }
+                // SAFETY: as above, and `copies` has room for page `next`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         src.add(p * page),
@@ -218,28 +279,61 @@ impl Pristine {
             }
         }
         out.copies.truncate(next * page);
-        if matches!(out.base, Base::None) {
-            // Unplugged slots of a fully copied region read as zero.
-            out.base = Base::Zero;
-        }
+        out.copies.shrink_to_fit();
         out
     }
 
-    /// Page `p` of the region as it was at the mark.
-    pub(crate) fn page(&self, p: usize) -> &[u8] {
+    /// Page `p` of the region as it was at the mark, or `None` if it must be
+    /// handed back to the userfaultfd handler instead.
+    pub(crate) fn page(&self, p: usize) -> Option<&[u8]> {
+        match self.run(p, 1).0 {
+            Source::Bytes(b) => Some(b),
+            Source::Zero => Some(&self.zero),
+            Source::Refetch => None,
+        }
+    }
+
+    /// The longest run of at most `max` pages from page `p` that go back to
+    /// the same kind of source, contiguously, and its length.
+    pub(crate) fn run(&self, p: usize, max: usize) -> (Source<'_>, usize) {
         let page = self.page;
+        let end = (p + max).min(self.index.len());
+        let mut k = 1;
         match (self.index[p], &self.base) {
-            (FROM_BASE, Base::File(map)) => {
-                assert!((p + 1) * page <= map.len);
-                // SAFETY: page `p` lies within the read-only mapping.
-                unsafe { std::slice::from_raw_parts(map.ptr.add(p * page), page) }
+            (ZERO_PAGE, _) | (FROM_BASE, Base::Zero) => {
+                while p + k < end && self.reads_zero(p + k) {
+                    k += 1;
+                }
+                (Source::Zero, k)
             }
-            (FROM_BASE, _) => &self.zero,
+            (FROM_BASE, Base::File(map)) => {
+                while p + k < end && self.index[p + k] == FROM_BASE {
+                    k += 1;
+                }
+                assert!((p + k) * page <= map.len);
+                // SAFETY: pages `p..p + k` lie within the read-only mapping.
+                let bytes = unsafe { std::slice::from_raw_parts(map.ptr.add(p * page), k * page) };
+                (Source::Bytes(bytes), k)
+            }
+            (FROM_BASE, Base::Uffd) => {
+                while p + k < end && self.index[p + k] == FROM_BASE {
+                    k += 1;
+                }
+                (Source::Refetch, k)
+            }
             (i, _) => {
+                while p + k < end && self.index[p + k] == i + u32::try_from(k).unwrap() {
+                    k += 1;
+                }
                 let i = i as usize;
-                &self.copies[i * page..(i + 1) * page]
+                (Source::Bytes(&self.copies[i * page..(i + k) * page]), k)
             }
         }
+    }
+
+    fn reads_zero(&self, p: usize) -> bool {
+        self.index[p] == ZERO_PAGE
+            || (self.index[p] == FROM_BASE && matches!(self.base, Base::Zero))
     }
 
     /// Pages copied at the mark.
@@ -266,6 +360,18 @@ mod tests {
 
     const PAGES: usize = 16;
 
+    fn anonymous_region() -> GuestRegionMmapExt {
+        let page = host_page_size();
+        let region = memory::anonymous(
+            &[(GuestAddress(0), PAGES * page)],
+            true,
+            HugePageConfig::None,
+        )
+        .unwrap()
+        .remove(0);
+        GuestRegionMmapExt::dram_from_mmap_region(region, 0)
+    }
+
     fn write_page(region: &GuestRegionMmapExt, p: usize, byte: u8) {
         let page = host_page_size();
         // SAFETY: page `p` is within the region, which nothing else uses.
@@ -279,29 +385,50 @@ mod tests {
     }
 
     #[test]
-    fn test_anonymous_copies_only_touched_pages() {
+    fn test_anonymous_copies_only_nonzero_touched_pages() {
         let page = host_page_size();
-        let region = memory::anonymous(
-            &[(GuestAddress(0), PAGES * page)],
-            true,
-            HugePageConfig::None,
-        )
-        .unwrap()
-        .remove(0);
-        let region = GuestRegionMmapExt::dram_from_mmap_region(region, 0);
+        let region = anonymous_region();
         write_page(&region, 3, 0xab);
         write_page(&region, 7, 0xcd);
-        let pristine = Pristine::capture(&region, false);
+        // Read only: present, but the zero page.
+        assert_eq!(read_page(&region, 9), vec![0; page]);
+        // Written, then zeroed again.
+        write_page(&region, 11, 1);
+        write_page(&region, 11, 0);
+        let pristine = Pristine::capture(&region, UffdMode::None);
         assert_eq!(pristine.pages(), PAGES);
         assert_eq!(pristine.copied_pages(), 2);
-        assert_eq!(pristine.page(3), vec![0xab; page]);
-        assert_eq!(pristine.page(7), vec![0xcd; page]);
-        assert_eq!(pristine.page(0), vec![0; page]);
+        assert_eq!(pristine.page(3).unwrap(), vec![0xab; page]);
+        assert_eq!(pristine.page(7).unwrap(), vec![0xcd; page]);
+        for p in [0, 9, 11] {
+            assert_eq!(pristine.page(p).unwrap(), vec![0; page]);
+        }
         // Later writes do not change what was captured.
         write_page(&region, 3, 1);
         write_page(&region, 0, 2);
-        assert_eq!(pristine.page(3), vec![0xab; page]);
-        assert_eq!(pristine.page(0), vec![0; page]);
+        assert_eq!(pristine.page(3).unwrap(), vec![0xab; page]);
+        assert_eq!(pristine.page(0).unwrap(), vec![0; page]);
+    }
+
+    #[test]
+    fn test_runs() {
+        let page = host_page_size();
+        let region = anonymous_region();
+        for p in [2, 3, 4, 8] {
+            write_page(&region, p, u8::try_from(p).unwrap());
+        }
+        let pristine = Pristine::capture(&region, UffdMode::None);
+        assert_eq!(pristine.run(0, PAGES), (Source::Zero, 2));
+        let (src, k) = pristine.run(2, PAGES);
+        assert_eq!(k, 3);
+        let Source::Bytes(bytes) = src else {
+            panic!("expected bytes")
+        };
+        assert_eq!(&bytes[page..2 * page], vec![3; page].as_slice());
+        assert_eq!(pristine.run(5, PAGES), (Source::Zero, 3));
+        // `max` caps a run.
+        assert_eq!(pristine.run(2, 2).1, 2);
+        assert_eq!(pristine.run(9, PAGES), (Source::Zero, PAGES - 9));
     }
 
     #[test]
@@ -309,7 +436,7 @@ mod tests {
         let page = host_page_size();
         let file = TempFile::new().unwrap();
         let contents: Vec<u8> = (0..PAGES)
-            .flat_map(|p| vec![u8::try_from(p).unwrap(); page])
+            .flat_map(|p| vec![u8::try_from(p).unwrap() + 1; page])
             .collect();
         file.as_file().write_all(&contents).unwrap();
         let region = memory::snapshot_file(
@@ -321,32 +448,45 @@ mod tests {
         .unwrap()
         .remove(0);
         let region = GuestRegionMmapExt::dram_from_mmap_region(region, 0);
-        // Page 2 read (still the file's), page 5 written (a private copy).
-        assert_eq!(read_page(&region, 2), vec![2; page]);
+        // Page 2 read (still the file's), page 5 written (a private copy),
+        // page 6 written with zeros.
+        assert_eq!(read_page(&region, 2), vec![3; page]);
         write_page(&region, 5, 0xee);
-        let pristine = Pristine::capture(&region, false);
+        write_page(&region, 6, 0);
+        let pristine = Pristine::capture(&region, UffdMode::None);
         assert_eq!(pristine.copied_pages(), 1);
-        assert_eq!(pristine.page(5), vec![0xee; page]);
+        assert_eq!(pristine.page(5).unwrap(), vec![0xee; page]);
+        assert_eq!(pristine.page(6).unwrap(), vec![0; page]);
         for p in [0, 2, PAGES - 1] {
-            assert_eq!(pristine.page(p), vec![u8::try_from(p).unwrap(); page]);
+            assert_eq!(
+                pristine.page(p).unwrap(),
+                vec![u8::try_from(p).unwrap() + 1; page]
+            );
         }
+        // Pages 0..5 come back from the file as one run.
+        assert_eq!(pristine.run(0, PAGES).1, 5);
         // The guest writing more pages later does not change the view.
         write_page(&region, 2, 9);
-        assert_eq!(pristine.page(2), vec![2; page]);
+        assert_eq!(pristine.page(2).unwrap(), vec![3; page]);
     }
 
     #[test]
-    fn test_uffd_copies_everything() {
+    fn test_uffd_modes() {
         let page = host_page_size();
-        let region = memory::anonymous(
-            &[(GuestAddress(0), PAGES * page)],
-            true,
-            HugePageConfig::None,
-        )
-        .unwrap()
-        .remove(0);
-        let region = GuestRegionMmapExt::dram_from_mmap_region(region, 0);
-        let pristine = Pristine::capture(&region, true);
-        assert_eq!(pristine.copied_pages(), PAGES);
+        let region = anonymous_region();
+        write_page(&region, 1, 7);
+        // Without refetch, everything is read (zero pages are not kept).
+        let all = Pristine::capture(&region, UffdMode::CopyAll);
+        assert_eq!(all.copied_pages(), 1);
+        assert_eq!(all.page(0).unwrap(), vec![0; page]);
+        // With refetch, a page not served yet goes back to the handler (a
+        // fresh region: copying everything above read every page in).
+        let region = anonymous_region();
+        write_page(&region, 1, 7);
+        let lazy = Pristine::capture(&region, UffdMode::Refetch);
+        assert_eq!(lazy.copied_pages(), 1);
+        assert_eq!(lazy.page(1).unwrap(), vec![7; page]);
+        assert!(lazy.page(0).is_none());
+        assert_eq!(lazy.run(2, PAGES), (Source::Refetch, PAGES - 2));
     }
 }

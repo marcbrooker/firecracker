@@ -52,7 +52,7 @@ use crate::vstate::vm::{VmError, or_dirty_bitmap};
 use crate::{DirtyBitmap, VmState, Vmm, VmmError};
 
 mod pristine;
-use pristine::Pristine;
+use pristine::{Pristine, Source, UffdMode};
 
 /// `FICLONE` from linux/fs.h: `_IOW(0x94, 9, int)`.
 const FICLONE: libc::c_ulong = 0x4004_9409;
@@ -98,6 +98,8 @@ pub struct ResetStats {
     /// With `hot_pages`: written pages that were write-protected, each of
     /// which cost the guest a fault.
     pub faulted: u64,
+    /// Pages handed back to the userfaultfd handler (`uffd_refetch`).
+    pub refetched: u64,
 }
 
 fn err(msg: impl Into<String>) -> VmmError {
@@ -168,13 +170,13 @@ fn reset_memory(
                 while p < npages && bit(words, p) {
                     p += 1;
                 }
-                for q in start..p {
-                    let old = src.page(base / page + q);
-                    // SAFETY: page `q` is within the slot; the guest is
-                    // paused and device emulation is stopped.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(old.as_ptr(), dst.add(q * page), page);
-                    }
+                let mut q = start;
+                while q < p {
+                    let (source, k) = src.run(base / page + q, p - q);
+                    // SAFETY: pages `q..q + k` are within the slot; the guest
+                    // is paused and device emulation is stopped.
+                    unsafe { put_back(dst.add(q * page), k * page, &source, stats)? };
+                    q += k;
                 }
                 stats.pages += (p - start) as u64;
             }
@@ -265,28 +267,39 @@ fn reset_memory_hot(
                 for (j, h) in hist.iter_mut().enumerate() {
                     let b = 1u64 << j;
                     let mut written = false;
+                    let old_unknown =
+                        bits[w] & b != 0 && src.page(first_page + first + j).is_none();
                     if bits[w] & b != 0 {
                         let off = (first + j) * page;
                         // SAFETY: `off + page` is within the slot, and `base +
                         // off + page` within `src`; the guest is paused.
                         let cur = unsafe { std::slice::from_raw_parts(dst.add(off), page) };
                         let old = src.page(first_page + first + j);
-                        if *h != 0 {
-                            stats.compared += 1;
-                            written = cur != old;
-                        } else {
-                            written = true;
-                            stats.faulted += 1;
+                        match old {
+                            // Not known here: the handler has it.
+                            None => written = true,
+                            Some(old) if *h != 0 => {
+                                stats.compared += 1;
+                                written = cur != old;
+                            }
+                            Some(_) => {
+                                written = true;
+                                stats.faulted += 1;
+                            }
                         }
                         if written {
+                            let (source, _) = src.run(first_page + first + j, 1);
                             // SAFETY: as above.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(old.as_ptr(), dst.add(off), page);
-                            }
+                            unsafe { put_back(dst.add(off), page, &source, stats)? };
                             stats.pages += 1;
                         }
                     }
                     *h = (*h << 1) | u8::from(written);
+                    if old_unknown {
+                        // A page handed back to the handler cannot be
+                        // compared, so it never stays hot.
+                        *h = 0;
+                    }
                     if *h != 0 {
                         stats.hot += 1;
                     } else if *log_w & b != 0 {
@@ -313,6 +326,40 @@ fn reset_memory_hot(
             kvm_vm
                 .clear_dirty_log(slot, &mut bits, npages)
                 .map_err(VmError::GetDirtyLog)?;
+        }
+    }
+    Ok(())
+}
+
+/// Put `len` bytes of guest memory at `dst` back from `source`.
+///
+/// # Safety
+///
+/// `dst..dst + len` must be page-aligned guest memory, not otherwise in use
+/// (the guest paused, device emulation stopped), and a `Bytes` source must
+/// hold `len` bytes.
+unsafe fn put_back(
+    dst: *mut u8,
+    len: usize,
+    source: &Source<'_>,
+    stats: &mut ResetStats,
+) -> Result<(), VmmError> {
+    match source {
+        // SAFETY: the caller's contract.
+        Source::Bytes(bytes) => unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) },
+        // SAFETY: the caller's contract.
+        Source::Zero => unsafe { std::ptr::write_bytes(dst, 0, len) },
+        Source::Refetch => {
+            // The handler serves these pages from the snapshot again on the
+            // guest's next access.
+            // SAFETY: the caller's contract; the range is guest memory.
+            if unsafe { libc::madvise(dst.cast(), len, libc::MADV_DONTNEED) } != 0 {
+                return Err(err(format!(
+                    "MADV_DONTNEED: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            stats.refetched += (len / host_page_size()) as u64;
         }
     }
     Ok(())
@@ -416,7 +463,11 @@ impl Vmm {
         if params.hot_pages {
             kvm_vm.enable_manual_dirty_log()?;
         }
-        let uffd = kvm_vm.common.uffd.is_some();
+        let uffd = match (kvm_vm.common.uffd.is_some(), params.uffd_refetch) {
+            (false, _) => UffdMode::None,
+            (true, false) => UffdMode::CopyAll,
+            (true, true) => UffdMode::Refetch,
+        };
         let mut pristine = Vec::new();
         let mut hot = Vec::new();
         let (mut copied, mut total) = (0usize, 0usize);
