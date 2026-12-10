@@ -29,6 +29,41 @@ use crate::vstate::memory::{Address, GuestMemoryMmap};
 use crate::vstate::vcpu::VcpuEmulation;
 use crate::vstate::vm::KvmVm;
 
+/// Whether the guest can change the register `id` (a KVM one-reg id). An
+/// in-place reset sets only these back: the rest are, for a vCPU that has
+/// already been set up, still what the snapshot says. Read-only to the
+/// guest are the firmware pseudo-registers (PSCI version, SMCCC
+/// workarounds, hypercall bitmaps), the CCSIDR values behind the demux
+/// group, and the ID and cache-type registers, which are the system
+/// registers with op0 = 3, CRn = 0 and op1 = 0, 1 or 3 (MIDR, MPIDR,
+/// REVIDR, ID_*, CCSIDR, CLIDR, CTR, DCZID, ...). CSSELR_EL1 (op1 = 2) is
+/// writable, and so are the op1 = 4 EL2 ones under nested virtualization.
+pub(crate) fn guest_can_write(id: u64) -> bool {
+    // The mask keeps bits 16..28 only, so this fits.
+    #[allow(clippy::cast_possible_truncation)]
+    let coproc = (id & u64::from(KVM_REG_ARM_COPROC_MASK)) as u32;
+    match coproc {
+        KVM_REG_ARM_FW | KVM_REG_ARM_FW_FEAT_BMAP | KVM_REG_ARM_DEMUX => false,
+        KVM_REG_ARM64_SYSREG => {
+            let field = |mask: u32, shift: u32| (id & u64::from(mask)) >> shift;
+            let op0 = field(
+                KVM_REG_ARM64_SYSREG_OP0_MASK,
+                KVM_REG_ARM64_SYSREG_OP0_SHIFT,
+            );
+            let op1 = field(
+                KVM_REG_ARM64_SYSREG_OP1_MASK,
+                KVM_REG_ARM64_SYSREG_OP1_SHIFT,
+            );
+            let crn = field(
+                KVM_REG_ARM64_SYSREG_CRN_MASK,
+                KVM_REG_ARM64_SYSREG_CRN_SHIFT,
+            );
+            !(op0 == 3 && crn == 0 && matches!(op1, 0 | 1 | 3))
+        }
+        _ => true,
+    }
+}
+
 /// Errors thrown while setting aarch64 registers.
 #[derive(Debug, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
 pub enum VcpuArchError {
@@ -342,7 +377,8 @@ impl KvmVcpu {
     }
 
     /// Put an initialized, paused vCPU back to `state` in place: every
-    /// register and the MP state. Unlike [`Self::restore_state`] this does
+    /// register the guest can change (see [`guest_can_write`]) and the MP
+    /// state. Unlike [`Self::restore_state`] this does
     /// not re-run KVM_ARM_VCPU_INIT or finalize the vCPU, which a vCPU that
     /// has run already does not need (and its SVE length cannot change).
     /// Setting the timer counter registers moves the VM's counter offset, so
@@ -351,7 +387,7 @@ impl KvmVcpu {
         for reg in state
             .regs
             .iter()
-            .filter(|reg| reg.id != KVM_REG_ARM64_SVE_VLS)
+            .filter(|reg| reg.id != KVM_REG_ARM64_SVE_VLS && guest_can_write(reg.id))
         {
             self.set_register(reg).map_err(KvmVcpuError::RestoreState)?;
         }
@@ -646,6 +682,44 @@ pub(crate) mod tests {
 
     /// Size in bytes of the guest's MMIO load.
     pub(crate) const MMIO_LOAD_SIZE: u64 = 4;
+
+    #[test]
+    fn test_guest_can_write() {
+        use crate::arch::aarch64::regs::{
+            CLIDR_EL1, ID_AA64PFR0_EL1, MIDR_EL1, MPIDR_EL1, SYS_CNTV_CVAL_EL0,
+        };
+        let sys = |op0: u64, op1: u64, crn: u64, crm: u64, op2: u64| {
+            KVM_REG_ARM64
+                | KVM_REG_SIZE_U64
+                | u64::from(KVM_REG_ARM64_SYSREG)
+                | (op0 << KVM_REG_ARM64_SYSREG_OP0_SHIFT)
+                | (op1 << KVM_REG_ARM64_SYSREG_OP1_SHIFT)
+                | (crn << KVM_REG_ARM64_SYSREG_CRN_SHIFT)
+                | (crm << KVM_REG_ARM64_SYSREG_CRM_SHIFT)
+                | op2
+        };
+        for id in [
+            MIDR_EL1,
+            MPIDR_EL1,
+            ID_AA64PFR0_EL1,
+            CLIDR_EL1,
+            sys(3, 3, 0, 0, 1),
+        ] {
+            assert!(!guest_can_write(id), "{id:#x}");
+        }
+        let fw = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | u64::from(KVM_REG_ARM_FW);
+        assert!(!guest_can_write(fw));
+        // CSSELR_EL1, SCTLR_EL1, TTBR0_EL1, the virtual timer, the PC.
+        for id in [
+            sys(3, 2, 0, 0, 0),
+            sys(3, 0, 1, 0, 0),
+            sys(3, 0, 2, 0, 0),
+            SYS_CNTV_CVAL_EL0,
+            arm64_core_reg_id!(KVM_REG_SIZE_U64, offset_of!(user_pt_regs, pc)),
+        ] {
+            assert!(guest_can_write(id), "{id:#x}");
+        }
+    }
 
     /// Builds a guest that loads an MMIO byte, increments a marker, then writes to MMIO.
     /// The guest runs at EL1 with the MMU off.
