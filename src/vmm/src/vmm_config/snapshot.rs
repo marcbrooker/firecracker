@@ -68,6 +68,11 @@ pub struct ResetParams {
     /// its bitmap (u64 LE words, bit `i` = page `i` of the region).
     #[serde(default)]
     pub dirty_bitmap_path: Option<PathBuf>,
+    /// If set, the VM may be running: Firecracker pauses it first if it is,
+    /// and resumes it after the reset, so one request does a whole cycle.
+    /// If the reset fails the VM stays paused.
+    #[serde(default)]
+    pub resume_vm: bool,
 }
 
 /// Stores the configuration that will be used for creating a snapshot.

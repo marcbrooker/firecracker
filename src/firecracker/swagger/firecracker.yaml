@@ -2249,6 +2249,13 @@ definitions:
           file. For each guest memory region, its index and word count (u32
           LE each), then its bitmap (u64 LE words, bit i = page i of the
           region).
+      resume_vm:
+        type: boolean
+        default: false
+        description:
+          If set, the microVM may be running. Firecracker pauses it first if
+          it is, and resumes it after the reset, so one request does a whole
+          cycle. If the reset fails the microVM stays paused.
 
   ResetStats:
     type: object

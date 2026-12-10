@@ -618,7 +618,19 @@ mod tests {
                 .unwrap()
                 .eq(&ParsedRequest::new_sync(VmmAction::ResetToMark(
                     ResetParams {
-                        dirty_bitmap_path: Some("/tmp/d".into())
+                        dirty_bitmap_path: Some("/tmp/d".into()),
+                        resume_vm: false,
+                    }
+                )))
+        );
+        let body = Body::new(r#"{"resume_vm": true}"#);
+        assert!(
+            parse_put_snapshot(&body, Some("reset"))
+                .unwrap()
+                .eq(&ParsedRequest::new_sync(VmmAction::ResetToMark(
+                    ResetParams {
+                        dirty_bitmap_path: None,
+                        resume_vm: true,
                     }
                 )))
         );

@@ -513,8 +513,24 @@ impl Vmm {
         Ok(())
     }
 
-    /// Put the paused VM back to the reset point. The VM stays paused.
+    /// Put the VM back to the reset point. It must be paused, and stays
+    /// paused, unless `params.resume_vm` is set: then a running VM is paused
+    /// first, and the VM is resumed after a successful reset.
     pub fn reset_to_mark(&mut self, params: &ResetParams) -> Result<ResetStats, VmmError> {
+        if params.resume_vm && self.instance_info.state == VmState::Running {
+            if self.reset_point.is_none() {
+                return Err(err("no reset point is marked"));
+            }
+            self.pause_vm()?;
+        }
+        let stats = self.reset_paused(params)?;
+        if params.resume_vm {
+            self.resume_vm()?;
+        }
+        Ok(stats)
+    }
+
+    fn reset_paused(&mut self, params: &ResetParams) -> Result<ResetStats, VmmError> {
         if self.instance_info.state != VmState::Paused {
             return Err(err("the VM must be paused"));
         }
