@@ -28,7 +28,7 @@ use vmm_sys_util::terminal::Terminal;
 
 use crate::arch::{GSI_MSI_END, host_page_size};
 pub use crate::arch::{KvmVm, KvmVmError, VmState};
-use crate::logger::{debug, info};
+use crate::logger::{debug, info, warn};
 use crate::nitro_enclave::enclave_vm::EnclaveVm;
 use crate::pci::PciSBDF;
 use crate::pci::msix::MsixTableEntry;
@@ -221,6 +221,23 @@ impl KvmVm {
 
             attempt += 1;
         };
+
+        // Prototype knob (tools/policy-vm): FC_HALT_POLL_NS sets how long KVM
+        // spins on a halted vCPU before it sleeps, for this VM only
+        // (KVM_CAP_HALT_POLL; the default is the kvm module's halt_poll_ns).
+        if let Some(ns) = std::env::var("FC_HALT_POLL_NS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            let mut cap = kvm_bindings::kvm_enable_cap {
+                cap: kvm_bindings::KVM_CAP_HALT_POLL,
+                ..Default::default()
+            };
+            cap.args[0] = ns;
+            if let Err(err) = fd.enable_cap(&cap) {
+                warn!("KVM_CAP_HALT_POLL: {err}");
+            }
+        }
 
         let vcpus_exit_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(VmError::EventFd)?;
 

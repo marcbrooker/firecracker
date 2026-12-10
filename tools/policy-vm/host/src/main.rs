@@ -169,6 +169,9 @@ fn pss_kib(pid: u32) -> u64 {
 struct Samples {
     total_us: Vec<f64>,
     reset_us: Vec<f64>,
+    /// Part of `reset_us`: from the reset's answer to the guest being
+    /// connected again (vsock only).
+    reconnect_us: Vec<f64>,
     serve_us: Vec<f64>,
     guest_run_us: Vec<f64>,
     policy_us: Vec<f64>,
@@ -218,6 +221,7 @@ fn report(mode: &str, name: &str, s: &Samples, n: usize, cpu_ns: u64) -> serde_j
         "decisions_per_req": s.decisions as f64 / n as f64,
         "doorbell_calls_per_req": s.calls as f64 / n as f64,
         "pages_med": median(&s.pages),
+        "reconnect_us_med": median(&s.reconnect_us),
         "cpu_us_per_req": cpu_ns as f64 / 1000.0 / n as f64,
         "status": s.status, "statuses": s.statuses, "stdout": s.stdout.trim(),
     });
@@ -372,19 +376,77 @@ fn send(s: &mut UnixStream, msg: &ToGuest) {
     s.write_all(&buf).expect("send frame");
 }
 
-fn boot(dir: &Path) -> (Fc, UnixStream) {
+/// Whether `PVM_TRANSPORT=vsock` selects vsock instead of the doorbell.
+fn use_vsock() -> bool {
+    std::env::var("PVM_TRANSPORT").is_ok_and(|t| t == "vsock")
+}
+
+/// The host's end of the guest's channel.
+enum Door {
+    /// The doorbell device's one connection, for the VM's life.
+    Bell(UnixStream),
+    /// Vsock: Firecracker connects each guest connection to port 5000 to
+    /// this listener. A reset closes the connection, and the guest connects
+    /// again and repeats its `Ready`.
+    Vsock {
+        listener: UnixListener,
+        conn: Option<UnixStream>,
+    },
+}
+
+impl Door {
+    fn stream(&mut self) -> &mut UnixStream {
+        match self {
+            Door::Bell(s) => s,
+            Door::Vsock { listener, conn } => {
+                conn.get_or_insert_with(|| listener.accept().expect("vsock connection").0)
+            }
+        }
+    }
+
+    /// After a reset: over vsock, take the guest's new connection and the
+    /// `Ready` it repeats on it (the host already has its content).
+    fn after_reset(&mut self) {
+        if let Door::Vsock { conn, .. } = self {
+            *conn = None;
+            let ToHost::Ready { .. } = recv(self.stream()) else {
+                panic!("expected a Ready after a reset");
+            };
+        }
+    }
+}
+
+fn boot(dir: &Path) -> (Fc, Door) {
     let sock = dir.join("api.sock");
-    let door = dir.join("doorbell.sock");
-    let _ = std::fs::remove_file(&sock);
-    let _ = std::fs::remove_file(&door);
-    let listener = UnixListener::bind(&door).expect("doorbell socket");
+    let bell = dir.join("doorbell.sock");
+    let vsock = dir.join("v.sock");
+    for p in [&sock, &bell, &vsock] {
+        let _ = std::fs::remove_file(p);
+    }
+    let vsock_port = PathBuf::from(format!("{}_5000", vsock.display()));
+    let _ = std::fs::remove_file(&vsock_port);
+    let listener =
+        UnixListener::bind(if use_vsock() { &vsock_port } else { &bell }).expect("channel socket");
     let console = std::fs::File::create(dir.join("console.log")).expect("console log");
-    let child = Command::new(env("PVM_FIRECRACKER"))
-        .arg("--api-sock")
+    let mut cmd = Command::new(env("PVM_FIRECRACKER"));
+    cmd.arg("--api-sock")
         .arg(&sock)
         .arg("--level")
-        .arg("Warning")
-        .env("FC_POLICY_DOORBELL", &door)
+        .arg("Warning");
+    if !use_vsock() {
+        cmd.env("FC_POLICY_DOORBELL", &bell);
+    }
+    let door = |listener: UnixListener| {
+        if use_vsock() {
+            Door::Vsock {
+                listener,
+                conn: None,
+            }
+        } else {
+            Door::Bell(listener.accept().expect("doorbell connects").0)
+        }
+    };
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(console.try_clone().unwrap())
         .stderr(console)
@@ -411,11 +473,11 @@ fn boot(dir: &Path) -> (Fc, UnixStream) {
                 "mem_backend": {"backend_type": "File", "backend_path": snap.join("mem")},
                 "track_dirty_pages": true,
                 "resume_vm": true,
+                "vsock_override": use_vsock().then(|| serde_json::json!({"uds_path": vsock})),
             })
             .to_string(),
         );
-        let (door, _) = listener.accept().expect("doorbell connects");
-        return (fc, door);
+        return (fc, door(listener));
     }
     let mem: u32 = std::env::var("PVM_MEM_MIB")
         .ok()
@@ -427,10 +489,20 @@ fn boot(dir: &Path) -> (Fc, UnixStream) {
         &serde_json::json!({
             "kernel_image_path": env("PVM_KERNEL"),
             "initrd_path": env("PVM_INITRD"),
-            "boot_args": "console=ttyS0 reboot=k panic=1 quiet rdinit=/init",
+            "boot_args": format!(
+                "console=ttyS0 reboot=k panic=1 quiet rdinit=/init{}",
+                if use_vsock() { " pvm=vsock" } else { "" }
+            ),
         })
         .to_string(),
     );
+    if use_vsock() {
+        fc.ok(
+            "PUT",
+            "/vsock",
+            &serde_json::json!({"guest_cid": 3, "uds_path": vsock}).to_string(),
+        );
+    }
     fc.ok(
         "PUT",
         "/machine-config",
@@ -438,8 +510,7 @@ fn boot(dir: &Path) -> (Fc, UnixStream) {
             .to_string(),
     );
     fc.ok("PUT", "/actions", r#"{"action_type": "InstanceStart"}"#);
-    let (door, _) = listener.accept().expect("doorbell connects");
-    (fc, door)
+    (fc, door(listener))
 }
 
 /// Send `command` to a guest waiting for one, and answer its effects until
@@ -503,7 +574,7 @@ fn serve(
 /// marked, with its own policy engine and history, as one box would have.
 struct Vm {
     fc: Fc,
-    door: UnixStream,
+    door: Door,
     pid: u32,
     interceptor: Arc<dyn EffectInterceptor>,
     rt: tokio::runtime::Runtime,
@@ -524,7 +595,7 @@ impl Vm {
         let (fc, mut door) = boot(dir);
         // A booted guest's first message is an empty Ready; a restored one
         // repeats the Ready it was waiting on when the snapshot was taken.
-        let ToHost::Ready { .. } = recv(&mut door) else {
+        let ToHost::Ready { .. } = recv(door.stream()) else {
             panic!("expected the first Ready");
         };
         let pid = fc.child.id();
@@ -567,7 +638,7 @@ impl Vm {
     fn request(&mut self, command: &str) -> (RunResult, Duration, u32) {
         self.seq += 1;
         serve(
-            &mut self.door,
+            self.door.stream(),
             &self.interceptor,
             &self.rt,
             &self.local,
@@ -577,11 +648,18 @@ impl Vm {
         )
     }
 
+    /// Reset and resume the VM, and (over vsock) wait for the guest to be
+    /// connected again. The stats gain `reconnect_us`, the time from the
+    /// reset's answer to the guest's repeated `Ready`.
     fn reset(&mut self) -> serde_json::Value {
         let stats = self
             .fc
             .ok("PUT", "/snapshot/reset", r#"{"resume_vm": true}"#);
-        serde_json::from_str(&stats).unwrap_or_default()
+        let t = Instant::now();
+        self.door.after_reset();
+        let mut stats: serde_json::Value = serde_json::from_str(&stats).unwrap_or_default();
+        stats["reconnect_us"] = (t.elapsed().as_secs_f64() * 1e6).into();
+        stats
     }
 }
 
@@ -617,11 +695,64 @@ fn pool(k: usize, n: usize, names: &[&str], dir: &Path) -> Vec<serde_json::Value
         .1;
     let barrier = Arc::new(std::sync::Barrier::new(k + 1));
     let done = Arc::new(std::sync::Barrier::new(k + 1));
+    // Per VM: requests done and the phase it is in (0 reset call, 1 waiting
+    // for the guest after the reset, 2 serving the request). A watchdog
+    // prints them and exits if no VM makes progress for 20 s.
+    let progress: Arc<Vec<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU8)>> =
+        Arc::new((0..k).map(|_| (0.into(), 0.into())).collect());
+    {
+        let progress = Arc::clone(&progress);
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut last = 0u64;
+            loop {
+                std::thread::sleep(Duration::from_secs(20));
+                let total: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
+                if total == last && total > 0 {
+                    for (i, p) in progress.iter().enumerate() {
+                        if p.0.load(Relaxed) < n as u64 {
+                            eprintln!(
+                                "stalled: vm{i} after {} requests, phase {}",
+                                p.0.load(Relaxed),
+                                p.1.load(Relaxed)
+                            );
+                            // Keep its state for a look offline.
+                            let d = dir.join(format!("vm{i}"));
+                            let sock = d.join("api.sock");
+                            let mut fc = Fc {
+                                child: Command::new("true").spawn().unwrap(),
+                                sock,
+                                api: None,
+                            };
+                            fc.api("PATCH", "/vm", r#"{"state": "Paused"}"#);
+                            let (code, text) = fc.api(
+                                "PUT",
+                                "/snapshot/create",
+                                &serde_json::json!({
+                                    "snapshot_type": "Full",
+                                    "snapshot_path": d.join("hung.vmstate"),
+                                    "mem_file_path": d.join("hung.mem"),
+                                })
+                                .to_string(),
+                            );
+                            eprintln!("snapshot of vm{i}: {code} {text}");
+                        }
+                    }
+                    std::process::exit(3);
+                }
+                last = total;
+            }
+        });
+    }
     let threads: Vec<_> = (0..k)
         .map(|i| {
             let d = dir.join(format!("vm{i}"));
             let (barrier, done) = (Arc::clone(&barrier), Arc::clone(&done));
+            let progress = Arc::clone(&progress);
             std::thread::spawn(move || {
+                use std::sync::atomic::Ordering::Relaxed;
+                let me = &progress[i];
                 std::fs::create_dir_all(&d).unwrap();
                 let mut vm = Vm::start(&d);
                 vm.mark();
@@ -631,9 +762,24 @@ fn pool(k: usize, n: usize, names: &[&str], dir: &Path) -> Vec<serde_json::Value
                 let mut lat = Vec::with_capacity(n);
                 for _ in 0..n {
                     let t0 = Instant::now();
-                    vm.reset();
+                    me.1.store(0, Relaxed);
+                    let stats = vm.fc.ok("PUT", "/snapshot/reset", r#"{"resume_vm": true}"#);
+                    drop(stats);
+                    me.1.store(1, Relaxed);
+                    if let Door::Vsock { conn, .. } = &mut vm.door {
+                        *conn = None;
+                    }
+                    let _ = vm.door.stream();
+                    me.1.store(3, Relaxed);
+                    if let Door::Vsock { .. } = vm.door {
+                        let ToHost::Ready { .. } = recv(vm.door.stream()) else {
+                            panic!("expected a Ready after a reset");
+                        };
+                    }
                     let t1 = Instant::now();
+                    me.1.store(2, Relaxed);
                     vm.request(command);
+                    me.0.fetch_add(1, Relaxed);
                     lat.push((
                         (t1 - t0).as_secs_f64() * 1e6,
                         t1.elapsed().as_secs_f64() * 1e6,
@@ -706,6 +852,8 @@ fn vm(n: usize, names: &[&str], dir: &Path) -> Vec<serde_json::Value> {
                 s.guest_run_us.push(result.run_us as f64);
                 s.policy_us.push(policy.as_secs_f64() * 1e6);
                 s.pages.push(st["pages"].as_f64().unwrap_or(0.0));
+                s.reconnect_us
+                    .push(st["reconnect_us"].as_f64().unwrap_or(0.0));
                 s.decisions += decisions;
                 s.calls += result.calls;
                 s.status(result.status);
