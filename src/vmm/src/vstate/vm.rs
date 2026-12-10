@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
 #[cfg(target_arch = "x86_64")]
@@ -97,6 +97,18 @@ pub struct VmCommon {
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
+    /// Pages written since the in-place reset point was marked that a
+    /// snapshot already took from the dirty log, one bitmap per region;
+    /// `None` with no reset point. See `crate::reset`.
+    pub dirty_since_mark: Mutex<Option<DirtyBitmap>>,
+    /// Pages that differ from the snapshot the VM runs from but are no
+    /// longer in the dirty log, because an in-place reset (or the mark) took
+    /// it. The next snapshot's dirty bitmap includes them.
+    pub dirty_base: Mutex<Option<DirtyBitmap>>,
+    /// KVM's manual dirty-log protection is on (`enable_manual_dirty_log`):
+    /// reading the log no longer clears it or write-protects pages again;
+    /// `clear_dirty_log` does, for the pages chosen.
+    pub manual_dirty_log: AtomicBool,
     /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
     /// to exercise partial-failure handling. 0 means never fail.
     #[cfg(test)]
@@ -114,6 +126,8 @@ pub enum VmError {
     CreateVm(kvm_ioctls::Error),
     /// Failed to get KVM's dirty log: {0}
     GetDirtyLog(kvm_ioctls::Error),
+    /// Cannot use KVM's manual dirty-log protection: {0}
+    ManualDirtyLog(kvm_ioctls::Error),
     /// {0}
     Arch(#[from] KvmVmError),
     /// Error during eventfd operations: {0}
@@ -222,6 +236,9 @@ impl KvmVm {
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
             vcpus_exit_evt,
+            dirty_since_mark: Mutex::new(None),
+            dirty_base: Mutex::new(None),
+            manual_dirty_log: AtomicBool::new(false),
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
         })
@@ -355,6 +372,32 @@ impl KvmVm {
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Resumed)))
         {
             return Err(crate::VmmError::VcpuMessage);
+        }
+        Ok(())
+    }
+
+    /// Put every paused vCPU back to its saved state, in place.
+    pub fn reset_vcpus(
+        &self,
+        states: &[Arc<crate::vstate::vcpu::VcpuState>],
+    ) -> Result<(), crate::VmmError> {
+        let mut handles = self.vcpus_handles();
+        if handles.len() != states.len() {
+            return Err(crate::VmmError::VcpuMessage);
+        }
+        for (handle, state) in handles.iter_mut().zip(states) {
+            handle
+                .send_event(crate::VcpuEvent::ResetState(state.clone()))
+                .map_err(|_| crate::VmmError::VcpuMessage)?;
+        }
+        for handle in handles.iter() {
+            match handle
+                .response_receiver()
+                .recv_timeout(crate::RECV_TIMEOUT_SEC)
+            {
+                Ok(crate::VcpuResponse::StateReset) => (),
+                other => return Err(crate::VmmError::VcpuReset(format!("{other:?}"))),
+            }
         }
         Ok(())
     }
@@ -617,11 +660,31 @@ impl KvmVm {
     ///
     /// If reading KVM's log fails, the pages taken so far are marked dirty again.
     pub fn take_dirty_bitmap(&self) -> Result<DirtyBitmap, VmError> {
+        let mut dirty_bitmap = self.take_dirty_since_last()?;
+        // An in-place reset needs every page written since its mark, and
+        // the snapshot needs the pages a reset took from the log.
+        if let Some(since) = self
+            .common
+            .dirty_since_mark
+            .lock()
+            .expect("Poisoned lock")
+            .as_mut()
+        {
+            or_dirty_bitmap(since, &dirty_bitmap);
+        }
+        if let Some(base) = self.common.dirty_base.lock().expect("Poisoned lock").take() {
+            or_dirty_bitmap(&mut dirty_bitmap, &base);
+        }
+        Ok(dirty_bitmap)
+    }
+
+    /// Takes the pages dirtied since the last take, one bitmap per region,
+    /// clearing Firecracker's bitmap and KVM's log, and nothing else.
+    pub(crate) fn take_dirty_since_last(&self) -> Result<DirtyBitmap, VmError> {
         let guest_memory = self.guest_memory();
         let mut dirty_bitmap = guest_memory.take_dirty();
         let merged = guest_memory.merge_slot_kvm_dirty_logs(&mut dirty_bitmap, |mem_slot| {
-            self.fd()
-                .get_dirty_log(mem_slot.slot, mem_slot.slice.len())
+            self.get_log(mem_slot.slot, mem_slot.slice.len())
                 .map_err(VmError::GetDirtyLog)
         });
         if let Err(err) = merged {
@@ -631,8 +694,81 @@ impl KvmVm {
         Ok(dirty_bitmap)
     }
 
+    /// Read slot `slot`'s KVM dirty log and clear it (pages write-protected
+    /// again), as `KVM_GET_DIRTY_LOG` does without manual protection.
+    fn get_log(&self, slot: u32, len: usize) -> Result<Vec<u64>, errno::Error> {
+        let mut log = self.fd().get_dirty_log(slot, len)?;
+        if self.common.manual_dirty_log.load(Ordering::Acquire) {
+            self.clear_dirty_log(slot, &mut log, len / host_page_size())?;
+        }
+        Ok(log)
+    }
+
+    /// Read slot `slot`'s KVM dirty log without clearing it. With manual
+    /// protection on, the pages whose bit stays set stay writable.
+    pub fn peek_dirty_log(&self, slot: u32, len: usize) -> Result<Vec<u64>, VmError> {
+        self.fd()
+            .get_dirty_log(slot, len)
+            .map_err(VmError::GetDirtyLog)
+    }
+
+    /// Turn on KVM's manual dirty-log protection (KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2).
+    pub fn enable_manual_dirty_log(&self) -> Result<(), VmError> {
+        if self.common.manual_dirty_log.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let cap_id = kvm_bindings::KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2;
+        if self.fd().check_extension_raw(u64::from(cap_id)) == 0 {
+            return Err(VmError::ManualDirtyLog(errno::Error::new(libc::ENOTSUP)));
+        }
+        let mut cap = kvm_bindings::kvm_enable_cap {
+            cap: cap_id,
+            ..Default::default()
+        };
+        cap.args[0] = u64::from(kvm_bindings::KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE);
+        // SAFETY: valid VM fd and a fully initialised struct the kernel only reads.
+        let ret = unsafe {
+            vmm_sys_util::ioctl::ioctl_with_ref(self.fd(), dirty_log_ioctls::KVM_ENABLE_CAP(), &cap)
+        };
+        if ret != 0 {
+            return Err(VmError::ManualDirtyLog(errno::Error::last()));
+        }
+        self.common.manual_dirty_log.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Clear the bits set in `bitmap` (pages `0..npages` of slot `slot`) from
+    /// the dirty log and write-protect those pages again. Needs manual
+    /// protection on.
+    pub fn clear_dirty_log(
+        &self,
+        slot: u32,
+        bitmap: &mut [u64],
+        npages: usize,
+    ) -> Result<(), errno::Error> {
+        let mut arg = kvm_bindings::kvm_clear_dirty_log {
+            slot,
+            num_pages: u32::try_from(npages).map_err(|_| errno::Error::new(libc::EINVAL))?,
+            first_page: 0,
+            ..Default::default()
+        };
+        arg.__bindgen_anon_1.dirty_bitmap = bitmap.as_mut_ptr().cast();
+        // SAFETY: valid VM fd; the bitmap covers `npages` bits and outlives the call.
+        let ret = unsafe {
+            vmm_sys_util::ioctl::ioctl_with_ref(
+                self.fd(),
+                dirty_log_ioctls::KVM_CLEAR_DIRTY_LOG(),
+                &arg,
+            )
+        };
+        if ret != 0 {
+            return Err(errno::Error::last());
+        }
+        Ok(())
+    }
+
     /// Whether guest memory tracks dirty pages. Either every region does, or none does.
-    fn tracks_dirty_pages(&self) -> bool {
+    pub(crate) fn tracks_dirty_pages(&self) -> bool {
         let guest_memory = self.guest_memory();
         let tracked = guest_memory
             .iter()
@@ -898,6 +1034,30 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
     }
 
     Ok(bitmap)
+}
+
+/// OR `src` into `dst`, region by region; `dst` grows to fit.
+pub(crate) fn or_dirty_bitmap(dst: &mut DirtyBitmap, src: &DirtyBitmap) {
+    if dst.len() < src.len() {
+        dst.resize(src.len(), Vec::new());
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        if d.len() < s.len() {
+            d.resize(s.len(), 0);
+        }
+        for (a, b) in d.iter_mut().zip(s) {
+            *a |= b;
+        }
+    }
+}
+
+// kvm-ioctls has no KVM_CLEAR_DIRTY_LOG wrapper, and no `enable_cap` on
+// aarch64; these are the uapi definitions.
+#[allow(missing_docs)]
+mod dirty_log_ioctls {
+    use kvm_bindings::{KVMIO, kvm_clear_dirty_log, kvm_enable_cap};
+    vmm_sys_util::ioctl_iow_nr!(KVM_ENABLE_CAP, KVMIO, 0xa3, kvm_enable_cap);
+    vmm_sys_util::ioctl_iowr_nr!(KVM_CLEAR_DIRTY_LOG, KVMIO, 0xc0, kvm_clear_dirty_log);
 }
 
 #[cfg(test)]

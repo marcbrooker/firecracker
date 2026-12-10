@@ -167,6 +167,14 @@ impl GICDevice {
             Self::V3(x) => x.restore_device(mpidrs, state),
         }
     }
+
+    /// Restore `state` into a GIC that has been running (an in-place reset).
+    pub fn reset_device(&self, mpidrs: &[u64], state: &GicState) -> Result<(), GicError> {
+        match self {
+            Self::V2(x) => x.restore_device(mpidrs, state),
+            Self::V3(x) => x.reset_device(mpidrs, state),
+        }
+    }
 }
 
 /// Create a GIC device.

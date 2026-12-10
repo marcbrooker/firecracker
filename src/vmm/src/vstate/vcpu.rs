@@ -303,6 +303,13 @@ impl Vcpu {
                     )))
                     .expect("vcpu channel unexpectedly closed");
             }
+            Ok(VcpuEvent::ResetState(_)) => {
+                self.response_sender
+                    .send(VcpuResponse::NotAllowed(String::from(
+                        "reset is unavailable while running",
+                    )))
+                    .expect("vcpu channel unexpectedly closed");
+            }
             Ok(VcpuEvent::Finish) => return VcpuRunState::Finished,
             // Unhandled exit of the other end.
             Err(TryRecvError::Disconnected) => {
@@ -371,6 +378,16 @@ impl Vcpu {
                             .expect("vcpu channel unexpectedly closed");
                     });
 
+                VcpuRunState::Paused
+            }
+            Ok(VcpuEvent::ResetState(state)) => {
+                let response = match self.kvm_vcpu.reset_to_state(&state) {
+                    Ok(()) => VcpuResponse::StateReset,
+                    Err(err) => VcpuResponse::Error(VcpuError::VcpuResponse(err)),
+                };
+                self.response_sender
+                    .send(response)
+                    .expect("vcpu channel unexpectedly closed");
                 VcpuRunState::Paused
             }
             Ok(VcpuEvent::Finish) => VcpuRunState::Finished,
@@ -538,6 +555,9 @@ pub enum VcpuEvent {
     SaveState,
     /// Event to dump CPU configuration of a paused Vcpu.
     DumpCpuConfig,
+    /// Put a paused, already-initialized vCPU back to this saved state, in
+    /// place (an in-place reset, `crate::reset`).
+    ResetState(std::sync::Arc<VcpuState>),
 }
 
 /// List of responses that the Vcpu reports.
@@ -556,6 +576,8 @@ pub enum VcpuResponse {
     SavedState(Box<VcpuState>),
     /// Vcpu is in the state where CPU config is dumped.
     DumpedCpuConfig(Box<CpuConfiguration>),
+    /// The vCPU was put back to the given state.
+    StateReset,
 }
 
 impl fmt::Debug for VcpuResponse {
@@ -569,6 +591,7 @@ impl fmt::Debug for VcpuResponse {
             Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
             NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
             DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
+            StateReset => write!(f, "VcpuResponse::StateReset"),
         }
     }
 }
@@ -839,12 +862,14 @@ pub(crate) mod tests {
             match self {
                 Paused | Resumed | Exited(_) => (),
                 Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) => (),
+                StateReset => (),
             };
             match (self, other) {
                 (Paused, Paused) | (Resumed, Resumed) => true,
                 (Exited(code), Exited(other_code)) => code == other_code,
                 (NotAllowed(_), NotAllowed(_))
                 | (SavedState(_), SavedState(_))
+                | (StateReset, StateReset)
                 | (DumpedCpuConfig(_), DumpedCpuConfig(_)) => true,
                 (Error(err), Error(other_err)) => {
                     format!("{:?}", err) == format!("{:?}", other_err)

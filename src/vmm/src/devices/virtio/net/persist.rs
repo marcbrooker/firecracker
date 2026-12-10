@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::device::Net;
 use super::{NET_NUM_QUEUES, NET_QUEUE_MAX_SIZE, TapError};
-use crate::devices::virtio::device::VirtioDeviceType;
+use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::mmds::data_store::Mmds;
 use crate::mmds::ns::MmdsNetworkStack;
@@ -131,6 +131,41 @@ impl Persist<'_> for Net {
         net.acked_features = state.virtio_state.acked_features;
 
         Ok(net)
+    }
+}
+
+impl Net {
+    /// Put this live device back to `state` in place, for an in-place reset
+    /// (`crate::reset`). RX buffers already taken from the guest are given
+    /// back (the queue rewinds past them), and every frame waiting in the
+    /// backend is dropped: it was sent to a guest timeline that the reset
+    /// discards. Returns how many frames were dropped.
+    pub fn reset_to_state(
+        &mut self,
+        state: &NetState,
+        mem: &GuestMemoryMmap,
+    ) -> Result<usize, crate::devices::virtio::persist::PersistError> {
+        if state.config_space.guest_mac != self.guest_mac {
+            return Err(crate::devices::virtio::persist::PersistError::InvalidInput);
+        }
+        // As in `prepare_save`, minus handing a deferred frame to the guest:
+        // the restored queue's `next_avail` already points before them.
+        self.rx_buffer.iovec.clear();
+        self.rx_buffer.used_bytes = 0;
+        self.rx_buffer.used_descriptors = 0;
+        let activated = self.is_activated();
+        let (queues, events) = (&mut self.queues, &self.queue_evts);
+        let mut queues: Vec<&mut _> = queues.iter_mut().collect();
+        let events: Vec<&_> = events.iter().collect();
+        state.virtio_state.reset_queues(
+            VirtioDeviceType::Net,
+            activated,
+            &mut queues,
+            &events,
+            mem,
+        )?;
+        self.acked_features = state.virtio_state.acked_features;
+        Ok(self.tap.drain())
     }
 }
 

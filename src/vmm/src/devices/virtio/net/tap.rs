@@ -165,6 +165,34 @@ impl Tap {
     }
 
     /// Set the offload flags for the tap interface.
+    /// Most frames `drain` reads in one call: about 4096 x 64 KiB at worst,
+    /// a few milliseconds. A network that keeps the queue full cannot hold a
+    /// reset (VM paused) in the loop.
+    pub const MAX_DRAIN: usize = 4096;
+
+    /// Read and drop the frames waiting on the tap, at most
+    /// [`Self::MAX_DRAIN`]; return how many (an in-place reset, `crate::reset`,
+    /// drops frames sent to the guest timeline it discards). Frames left
+    /// behind reach the guest after the reset like any other late packet.
+    pub fn drain(&self) -> usize {
+        self.drain_at_most(Self::MAX_DRAIN)
+    }
+
+    fn drain_at_most(&self, limit: usize) -> usize {
+        let mut buf = [0u8; 65562];
+        let mut n = 0;
+        while n < limit {
+            // SAFETY: `buf` is valid for writes of its length, the fd is ours
+            // and non-blocking, and the result is checked.
+            let ret = unsafe { libc::read(self.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if ret <= 0 {
+                break;
+            }
+            n += 1;
+        }
+        n
+    }
+
     pub fn set_offload(&self, flags: c_uint) -> Result<(), TapError> {
         // SAFETY: ioctl is safe. Called with a valid tap fd, and we check the return.
         if unsafe { ioctl_with_val(&self.tap_file, TUNSETOFFLOAD(), c_ulong::from(flags)) } < 0 {

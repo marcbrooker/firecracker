@@ -96,6 +96,8 @@ pub mod mmds;
 pub mod pci;
 /// Save/restore utilities.
 pub mod persist;
+/// In-place reset of a running microVM to a marked point.
+pub mod reset;
 /// Resource store for configured microVM resources.
 pub mod resources;
 /// microVM RPC API adapters.
@@ -266,6 +268,10 @@ pub enum VmmError {
     VcpuResume,
     /// Failed to message the vCPUs.
     VcpuMessage,
+    /// A vCPU could not be reset: {0}
+    VcpuReset(String),
+    /// In-place reset: {0}
+    Reset(String),
     /// Operation not supported on {0} VMs.
     NotSupportedOnVmType(&'static str),
     /// Cannot spawn Vcpu thread: {0}
@@ -325,6 +331,8 @@ pub struct Vmm {
     device_manager: DeviceManager,
     // Cleared once a device writing guest memory without dirty tracking is hot-plugged
     can_create_diff_snapshots: bool,
+    /// The in-place reset point, if one is marked. See [`reset`].
+    pub reset_point: Option<Box<reset::ResetPoint>>,
 }
 
 impl Vmm {

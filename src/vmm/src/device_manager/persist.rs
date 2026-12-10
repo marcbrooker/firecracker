@@ -683,6 +683,105 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
     }
 }
 
+impl MMIOVirtioDevices {
+    /// Why these devices cannot be reset in place, if they cannot. Only
+    /// virtio-block with the sync engine and virtio-net are supported.
+    pub fn check_resettable(&self) -> Result<(), String> {
+        self.for_each_virtio_mmio_device(|dtype, devid, device| {
+            let transport = device.inner.lock().expect("Poisoned lock");
+            let mut locked = transport.locked_device();
+            match dtype {
+                VirtioDeviceType::Block => {
+                    let block = locked.as_mut_any().downcast_mut::<Block>().unwrap();
+                    match block {
+                        Block::Virtio(b) => b.check_resettable(),
+                        _ => Err(format!(
+                            "block device {devid}: vhost-user block devices cannot be reset"
+                        )),
+                    }
+                }
+                VirtioDeviceType::Net => Ok(()),
+                other => Err(format!(
+                    "device {devid}: {other:?} devices cannot be reset in place"
+                )),
+            }
+        })
+    }
+
+    /// Call `f(drive_id, device)` for every writable virtio-block drive.
+    pub fn for_each_writable_drive(
+        &self,
+        mut f: impl FnMut(
+            &str,
+            &mut crate::devices::virtio::block::virtio::VirtioBlock,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.for_each_virtio_mmio_device(|dtype, devid, device| {
+            if *dtype != VirtioDeviceType::Block {
+                return Ok(());
+            }
+            let transport = device.inner.lock().expect("Poisoned lock");
+            let mut locked = transport.locked_device();
+            match locked.as_mut_any().downcast_mut::<Block>().unwrap() {
+                Block::Virtio(b) if b.is_writable() => f(devid, b),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    /// Put every virtio device back to `states` in place (see `crate::reset`).
+    /// Returns the number of network frames dropped from the backends.
+    pub fn reset_to(
+        &self,
+        states: &DeviceStates<MMIODeviceState>,
+        mem: &GuestMemoryMmap,
+    ) -> Result<usize, String> {
+        let mut dropped = 0;
+        self.for_each_virtio_mmio_device(|dtype, devid, device| {
+            let mut transport = device.inner.lock().expect("Poisoned lock");
+            let transport_state = {
+                let device_arc = transport.device();
+                let mut locked = device_arc.lock().expect("Poisoned lock");
+                match dtype {
+                    VirtioDeviceType::Block => {
+                        let state = states
+                            .block_devices
+                            .iter()
+                            .find(|s| &s.device_id == devid)
+                            .ok_or_else(|| format!("no saved state for block {devid}"))?;
+                        let (Block::Virtio(block), BlockState::Virtio(bstate)) = (
+                            locked.as_mut_any().downcast_mut::<Block>().unwrap(),
+                            &state.device_state,
+                        ) else {
+                            return Err(format!("block {devid} is not virtio-block"));
+                        };
+                        block
+                            .reset_to_state(bstate, mem)
+                            .map_err(|err| format!("block {devid}: {err}"))?;
+                        state.transport_state.transport_state.clone()
+                    }
+                    VirtioDeviceType::Net => {
+                        let state = states
+                            .net_devices
+                            .iter()
+                            .find(|s| &s.device_id == devid)
+                            .ok_or_else(|| format!("no saved state for net {devid}"))?;
+                        let net = locked.as_mut_any().downcast_mut::<Net>().unwrap();
+                        dropped += net
+                            .reset_to_state(&state.device_state, mem)
+                            .map_err(|err| format!("net {devid}: {err}"))?;
+                        state.transport_state.transport_state.clone()
+                    }
+                    other => return Err(format!("{other:?} devices cannot be reset in place")),
+                }
+            };
+            transport.reset_to_state(&transport_state);
+            Ok(())
+        })?;
+        Ok(dropped)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "aarch64")]

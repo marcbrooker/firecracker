@@ -5,8 +5,8 @@ use serde::de::Error as DeserializeError;
 use vmm::logger::{IncMetric, METRICS};
 use vmm::rpc_interface::VmmAction;
 use vmm::vmm_config::snapshot::{
-    CreateSnapshotParams, LoadSnapshotConfig, LoadSnapshotParams, MemBackendConfig, MemBackendType,
-    Vm, VmState,
+    CreateSnapshotParams, LoadSnapshotConfig, LoadSnapshotParams, MarkParams, MemBackendConfig,
+    MemBackendType, ResetParams, Vm, VmState,
 };
 
 use super::super::parsed_request::{ParsedRequest, RequestError};
@@ -31,6 +31,22 @@ pub(crate) fn parse_put_snapshot(
         Some(request_type) => match request_type {
             "create" => parse_put_snapshot_create(body),
             "load" => parse_put_snapshot_load(body),
+            "reset-mark" => {
+                let params = if body.raw().is_empty() {
+                    MarkParams::default()
+                } else {
+                    serde_json::from_slice::<MarkParams>(body.raw())?
+                };
+                Ok(ParsedRequest::new_sync(VmmAction::MarkResetPoint(params)))
+            }
+            "reset" => {
+                let params = if body.raw().is_empty() {
+                    ResetParams::default()
+                } else {
+                    serde_json::from_slice::<ResetParams>(body.raw())?
+                };
+                Ok(ParsedRequest::new_sync(VmmAction::ResetToMark(params)))
+            }
             _ => Err(RequestError::InvalidPathMethod(
                 format!("/snapshot/{}", request_type),
                 Method::Put,
@@ -571,6 +587,39 @@ mod tests {
         );
         parse_put_snapshot(&Body::new(body), Some("invalid")).unwrap_err();
         parse_put_snapshot(&Body::new(body), None).unwrap_err();
+    }
+
+    #[test]
+    fn test_parse_put_snapshot_reset() {
+        let body = Body::new("{}");
+        assert!(parse_put_snapshot(&body, Some("reset-mark")).unwrap().eq(
+            &ParsedRequest::new_sync(VmmAction::MarkResetPoint(MarkParams::default()))
+        ));
+        assert!(
+            parse_put_snapshot(&Body::new(r#"{"hot_pages": true}"#), Some("reset-mark"))
+                .unwrap()
+                .eq(&ParsedRequest::new_sync(VmmAction::MarkResetPoint(
+                    MarkParams { hot_pages: true }
+                )))
+        );
+        assert!(
+            parse_put_snapshot(&body, Some("reset"))
+                .unwrap()
+                .eq(&ParsedRequest::new_sync(VmmAction::ResetToMark(
+                    ResetParams::default()
+                )))
+        );
+        let body = Body::new(r#"{"dirty_bitmap_path": "/tmp/d"}"#);
+        assert!(
+            parse_put_snapshot(&body, Some("reset"))
+                .unwrap()
+                .eq(&ParsedRequest::new_sync(VmmAction::ResetToMark(
+                    ResetParams {
+                        dirty_bitmap_path: Some("/tmp/d".into())
+                    }
+                )))
+        );
+        parse_put_snapshot(&Body::new(r#"{"bogus": 1}"#), Some("reset")).unwrap_err();
     }
 
     #[test]

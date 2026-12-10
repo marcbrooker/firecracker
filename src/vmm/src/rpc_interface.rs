@@ -111,6 +111,10 @@ pub enum VmmAction {
     PutCpuConfiguration(CustomCpuTemplate),
     /// Resume the guest, by resuming the microVM VCPUs.
     Resume,
+    /// Mark the paused microVM's current state as the in-place reset point.
+    MarkResetPoint(crate::vmm_config::snapshot::MarkParams),
+    /// Put the paused microVM back to the marked reset point, in place.
+    ResetToMark(crate::vmm_config::snapshot::ResetParams),
     /// Set the balloon device or update the one that already exists using the
     /// `BalloonDeviceConfig` as input. This action can only be called before the microVM
     /// has booted.
@@ -272,6 +276,8 @@ pub enum VmmData {
     VirtioMemStatus(VirtioMemStatus),
     /// The status of the virtio-balloon hinting run
     HintingStatus(HintingStatus),
+    /// What an in-place reset did.
+    ResetStats(crate::reset::ResetStats),
 }
 
 fn mmds_patch_data(
@@ -541,6 +547,8 @@ impl<'a> PrebootApiController<'a> {
             | FlushMetrics
             | Pause
             | Resume
+            | MarkResetPoint(_)
+            | ResetToMark(_)
             | GetBalloonStats
             | GetMemoryHotplugStatus
             | UpdateBalloon(_)
@@ -901,6 +909,20 @@ impl RuntimeApiController {
                 value,
             ),
             Resume => self.resume(),
+            MarkResetPoint(params) => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .mark_reset_point(&params)
+                .map(|()| VmmData::Empty)
+                .map_err(VmmActionError::InternalVmm),
+            ResetToMark(params) => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .reset_to_mark(&params)
+                .map(VmmData::ResetStats)
+                .map_err(VmmActionError::InternalVmm),
             SendCtrlAltDel => self.send_ctrl_alt_del(),
             UpdateBalloon(balloon_update) => self
                 .vmm

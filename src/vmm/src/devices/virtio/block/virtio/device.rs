@@ -509,6 +509,56 @@ pub(crate) struct BlockResources {
     pub(crate) queue_idx: u16,
     pub(crate) disk: DiskProperties,
     pub(crate) is_io_engine_throttled: bool,
+    /// Byte ranges written since the in-place reset point was marked, if
+    /// one is (`crate::reset`). Not part of the snapshot.
+    pub(crate) written_since_mark: Option<WriteLog>,
+}
+
+/// What a drive wrote since the in-place reset mark.
+#[derive(Debug, Default)]
+pub struct WriteLog {
+    /// (offset, length) of writes, in bytes. A write that touches or
+    /// overlaps the previous one is merged into it.
+    pub ranges: Vec<(u64, u64)>,
+    /// Reset the whole file instead of `ranges`: something changed it in a
+    /// way the log does not list (a discard), or the guest wrote more
+    /// ranges than the log keeps.
+    pub whole: bool,
+}
+
+impl WriteLog {
+    /// Most ranges kept (16 bytes each, so 1 MiB). Past this the guest is
+    /// writing in many scattered pieces, and reflinking the whole file back
+    /// is cheaper than copying them; the log then stops growing.
+    pub const MAX_RANGES: usize = 65536;
+
+    /// Record a write of `len` bytes at `offset`.
+    pub fn record(&mut self, offset: u64, len: u64) {
+        if self.whole || len == 0 {
+            return;
+        }
+        let end = offset.saturating_add(len);
+        if let Some((last_off, last_len)) = self.ranges.last_mut() {
+            let last_end = *last_off + *last_len;
+            if offset <= last_end && end >= *last_off {
+                let start = offset.min(*last_off);
+                *last_len = end.max(last_end) - start;
+                *last_off = start;
+                return;
+            }
+        }
+        if self.ranges.len() >= Self::MAX_RANGES {
+            self.set_whole();
+            return;
+        }
+        self.ranges.push((offset, len));
+    }
+
+    /// Reset the whole file; the ranges are no longer needed.
+    pub fn set_whole(&mut self) {
+        self.whole = true;
+        self.ranges = Vec::new();
+    }
 }
 
 impl BlockResources {
@@ -556,6 +606,7 @@ impl VirtioBlock {
                     config.image_format,
                 )?,
                 is_io_engine_throttled: false,
+                written_since_mark: None,
             });
         }
 

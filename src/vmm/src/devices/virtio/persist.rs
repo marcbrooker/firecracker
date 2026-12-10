@@ -7,6 +7,8 @@ use std::num::Wrapping;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use vmm_sys_util::eventfd::EventFd;
+
 use serde::{Deserialize, Serialize};
 
 use super::queue::{InvalidAvailIdx, QueueError};
@@ -196,6 +198,64 @@ impl VirtioDeviceState {
                     .map_err(PersistError::QueueConstruction)
             })
             .collect()
+    }
+}
+
+impl VirtioDeviceState {
+    /// Put a live device's queues back to this saved state, in place, for an
+    /// in-place reset (`crate::reset`), where the device object outlives the
+    /// reset. `queues` and `events` are the device's queues and their kick
+    /// eventfds; pending kicks are discarded, since they refer to the queue
+    /// contents the reset throws away. The caller puts back the acked
+    /// features and anything device specific.
+    pub fn reset_queues(
+        &self,
+        device_type: VirtioDeviceType,
+        activated: bool,
+        queues: &mut [&mut Queue],
+        events: &[&EventFd],
+        mem: &GuestMemoryMmap,
+    ) -> Result<(), PersistError> {
+        if activated != self.activated
+            || queues.len() != self.queues.len()
+            || device_type != self.device_type
+        {
+            return Err(PersistError::InvalidInput);
+        }
+        let args = QueueConstructorArgs {
+            mem: mem.clone(),
+            is_activated: self.activated,
+        };
+        let uses_notif_suppression = (self.acked_features & (1u64 << VIRTIO_RING_F_EVENT_IDX)) != 0;
+        for (queue, state) in queues.iter_mut().zip(&self.queues) {
+            // The caller committed the old queue's dirty pages; this one
+            // has none left to report.
+            queue.commit_dirty();
+            **queue =
+                Queue::restore(args.clone(), state).map_err(PersistError::QueueConstruction)?;
+            if uses_notif_suppression {
+                queue.enable_notif_suppression();
+            }
+        }
+        for evt in events {
+            let _ = evt.read();
+        }
+        Ok(())
+    }
+}
+
+impl MmioTransport {
+    /// Put the transport registers and interrupt status back to `state`, in
+    /// place (see [`VirtioDeviceState::reset_queues`]).
+    pub fn reset_to_state(&mut self, state: &MmioTransportState) {
+        self.features_select = state.features_select;
+        self.acked_features_select = state.acked_features_select;
+        self.queue_select = state.queue_select;
+        self.device_status = state.device_status;
+        self.config_generation = state.config_generation;
+        self.interrupt
+            .irq_status
+            .store(state.interrupt_status, Ordering::SeqCst);
     }
 }
 
@@ -543,6 +603,19 @@ mod tests {
     fn test_block_over_mmiotransport_persistence() {
         let (mmio_transport, interrupt, mem, block) = create_default_block();
         generic_mmiotransport_persistence_test(mmio_transport, interrupt, mem, block);
+    }
+
+    #[test]
+    fn test_mmio_transport_reset_in_place() {
+        let (mut mmio_transport, _interrupt, _mem, _block) = create_default_block();
+        let transport_state = mmio_transport.save();
+        mmio_transport.queue_select = 7;
+        mmio_transport
+            .interrupt
+            .irq_status
+            .store(1, Ordering::SeqCst);
+        mmio_transport.reset_to_state(&transport_state);
+        assert_eq!(mmio_transport.save(), transport_state);
     }
 
     #[test]

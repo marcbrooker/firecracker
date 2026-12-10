@@ -341,6 +341,25 @@ impl KvmVcpu {
         Ok(())
     }
 
+    /// Put an initialized, paused vCPU back to `state` in place: every
+    /// register and the MP state. Unlike [`Self::restore_state`] this does
+    /// not re-run KVM_ARM_VCPU_INIT or finalize the vCPU, which a vCPU that
+    /// has run already does not need (and its SVE length cannot change).
+    /// Setting the timer counter registers moves the VM's counter offset, so
+    /// the guest's clock returns to the saved value too.
+    pub fn reset_to_state(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
+        for reg in state
+            .regs
+            .iter()
+            .filter(|reg| reg.id != KVM_REG_ARM64_SVE_VLS)
+        {
+            self.set_register(reg).map_err(KvmVcpuError::RestoreState)?;
+        }
+        self.set_mpstate(state.mp_state)
+            .map_err(KvmVcpuError::RestoreState)?;
+        Ok(())
+    }
+
     /// Dumps CPU configuration.
     pub fn dump_cpu_config(&self) -> Result<CpuConfiguration, KvmVcpuError> {
         let mut regs = Aarch64RegisterVec::default();

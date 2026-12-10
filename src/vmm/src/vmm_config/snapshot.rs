@@ -39,6 +39,29 @@ pub enum MemBackendType {
     SharedMemfd,
 }
 
+/// Parameters of `PUT /snapshot/reset-mark` (`crate::reset`).
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkParams {
+    /// Leave pages written in any of the last 8 reset cycles writable, so
+    /// the guest takes no write-protect fault on them, and compare them
+    /// with their marked contents on every reset instead. Turns on KVM's
+    /// manual dirty-log protection for the rest of this VM's life.
+    #[serde(default)]
+    pub hot_pages: bool,
+}
+
+/// Parameters of `PUT /snapshot/reset` (an in-place reset, `crate::reset`).
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetParams {
+    /// If set, write the pages copied back by this reset to this file: for
+    /// each guest memory region, its index and word count (u32 LE each), then
+    /// its bitmap (u64 LE words, bit `i` = page `i` of the region).
+    #[serde(default)]
+    pub dirty_bitmap_path: Option<PathBuf>,
+}
+
 /// Stores the configuration that will be used for creating a snapshot.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -10,6 +10,11 @@ and this project adheres to
 
 ### Added
 
+- Added in-place reset (experimental, aarch64): `PUT /snapshot/reset-mark` and
+  `PUT /snapshot/reset` put a paused microVM back to a marked point without a
+  new process or a snapshot load, copying back only the guest pages and drive
+  ranges written since the mark. See
+  [In-place reset](docs/snapshotting/in-place-reset.md).
 - Added `uffd_layered_handler`, an example page-fault handler that restores a
   microVM from a Full snapshot followed by a chain of Diff snapshots.
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),

@@ -218,6 +218,7 @@ impl ParsedRequest {
                     Self::success_response_with_data(hinting_status)
                 }
                 VmmData::EnclaveConfiguration(config) => Self::success_response_with_data(config),
+                VmmData::ResetStats(stats) => Self::success_response_with_data(stats),
                 VmmData::InstanceInformation(info) => Self::success_response_with_data(info),
                 VmmData::VmmVersion(version) => Self::success_response_with_data(
                     &serde_json::json!({ "firecracker_version": version.as_str() }),
@@ -628,6 +629,9 @@ pub mod tests {
                 }
                 VmmData::HintingStatus(status) => {
                     http_response(&serde_json::to_string(status).unwrap(), 200)
+                }
+                VmmData::ResetStats(stats) => {
+                    http_response(&serde_json::to_string(stats).unwrap(), 200)
                 }
                 VmmData::Empty => http_response("", 204),
                 VmmData::EnclaveConfiguration(cfg) => {

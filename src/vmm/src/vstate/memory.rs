@@ -405,7 +405,7 @@ pub struct GuestRegionMmapExt {
     pub slot_from: u32,
     /// the size of the slots of this region. Hotpluggable slots are a multiple of 64 host pages
     /// (256 KiB with 4 KiB pages), so each starts on a word of the region's dirty bitmap.
-    slot_size: usize,
+    pub(crate) slot_size: usize,
     /// a bitvec indicating whether slot `i` is plugged into KVM (1) or not (0)
     pub plugged: Mutex<BitVec>,
 }

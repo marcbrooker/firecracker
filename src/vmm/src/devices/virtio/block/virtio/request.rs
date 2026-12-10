@@ -419,7 +419,7 @@ impl Request {
         false
     }
 
-    fn offset(&self) -> u64 {
+    pub(crate) fn offset(&self) -> u64 {
         self.sector << SECTOR_SHIFT
     }
 

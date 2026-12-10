@@ -1,0 +1,78 @@
+# In-place reset
+
+> [!WARNING]
+>
+> In-place reset is experimental. It is implemented on aarch64 only.
+
+An in-place reset puts a running microVM back to a point marked earlier, without
+starting a new Firecracker process or loading a snapshot. It is meant for
+workloads that go back to the same state many times, such as testing and
+fuzzing.
+
+## API
+
+Both requests need the microVM to be paused.
+
+- `PUT /snapshot/reset-mark` records the reset point: the vCPU, interrupt
+  controller and device state, a copy of guest memory, and a reflink copy of
+  each writable drive (made in the drive's directory, so its filesystem must
+  support reflinks, as XFS and btrfs do). A later mark replaces it.
+- `PUT /snapshot/reset` puts the microVM back to the reset point. It stays
+  paused. The response reports how many guest pages were copied back and how
+  long each part took.
+
+```bash
+curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
+    -d '{"state": "Paused"}'
+curl --unix-socket /tmp/firecracker.socket -X PUT \
+    'http://localhost/snapshot/reset-mark' -d '{}'
+curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
+    -d '{"state": "Resumed"}'
+# ... the guest runs ...
+curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
+    -d '{"state": "Paused"}'
+curl --unix-socket /tmp/firecracker.socket -X PUT \
+    'http://localhost/snapshot/reset' -d '{}'
+curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \
+    -d '{"state": "Resumed"}'
+```
+
+## What a reset does
+
+- Copies back the guest pages written since the mark, found from KVM's dirty log
+  and Firecracker's own dirty bits. Dirty page tracking must be on
+  (`track_dirty_pages` at boot, or on snapshot load).
+- Copies back the drive ranges written since the mark from the reflink copy.
+  Past 65,536 written ranges, or after a discard, the whole file is reflinked
+  back instead.
+- Puts each virtio device's queues, negotiated features and MMIO transport
+  registers back. Frames waiting on a network device's tap are dropped (at most
+  4,096 per reset).
+- Sets every vCPU register back, timer counters included, so the guest clock
+  goes back too, and restores the interrupt controller.
+
+The KVM VM, its memory slots, vCPU threads, irqfds and ioeventfds stay as they
+are, which is where most of a snapshot restore's time goes.
+
+## Hot pages
+
+`PUT /snapshot/reset-mark` with `{"hot_pages": true}` turns on KVM's manual
+dirty-log protection for the rest of the microVM's life. Pages written in any of
+the last 8 resets then stay writable, so the guest takes no write-protect fault
+on them; each reset compares them with their marked contents and copies back
+those that changed. This helps when the guest writes much the same pages every
+time, and costs extra copying when the pages it writes keep moving.
+
+## Limits
+
+- aarch64 only.
+- Only MMIO virtio-block (Sync engine, one queue, no worker threads) and
+  virtio-net devices. The mark is refused with any other device.
+- The serial console, RTC and GPIO keep their state across a reset.
+- VMGenID is not changed, so the guest is not told it went back. Every reset
+  starts the guest from the same RNG state, as restoring one snapshot many times
+  does (see [random for clones](random-for-clones.md)).
+- Guest memory is copied in full at the mark, doubling the memory a microVM
+  uses.
+- `PUT /snapshot/reset` can write the pages it copied back to a file
+  (`dirty_bitmap_path`), for measuring how stable a workload's dirty set is.

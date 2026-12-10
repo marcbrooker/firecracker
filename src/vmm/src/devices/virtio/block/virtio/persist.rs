@@ -9,8 +9,9 @@ use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use vmm_sys_util::eventfd::EventFd;
 
+use super::device::WriteLog;
 use super::device::{BlockResources, BlockRuntimeState, DiskProperties};
-use super::io::DiskImageFormat;
+use super::io::{DiskImageFormat, FileEngine};
 use super::worker::WorkerHandle;
 use super::*;
 use crate::devices::virtio::block::persist::BlockConstructorArgs;
@@ -27,6 +28,7 @@ use crate::rate_limiter::RateLimiter;
 use crate::rate_limiter::persist::RateLimiterState;
 use crate::snapshot::Persist;
 use crate::vmm_config::RateLimiterConfig;
+use crate::vstate::memory::GuestMemoryMmap;
 
 /// Holds info about block's file engine type. Gets saved in snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,94 @@ pub struct VirtioBlockState {
     num_queues: Option<NonZeroU16>,
     #[serde(default)]
     disk_image_format: DiskImageFormat,
+}
+
+impl VirtioBlock {
+    /// The worker owning the data path, if it runs on the VMM thread.
+    fn inline_worker(&mut self) -> Option<&mut super::worker::BlockWorker> {
+        match &mut self.state {
+            BlockRuntimeState::Inline(worker) => Some(worker),
+            _ => None,
+        }
+    }
+
+    /// Why this drive cannot be reset in place (`crate::reset`), if it cannot:
+    /// only an activated drive with the Sync engine and a single queue on the
+    /// VMM thread can.
+    pub fn check_resettable(&self) -> Result<(), String> {
+        let id = &self.config.drive_id;
+        match &self.state {
+            BlockRuntimeState::Inline(worker)
+                if matches!(worker.resources.disk.file_engine, FileEngine::Sync(_)) =>
+            {
+                Ok(())
+            }
+            BlockRuntimeState::Inline(_) => Err(format!(
+                "drive {id}: only the Sync IO engine can be reset in place"
+            )),
+            _ => Err(format!(
+                "drive {id}: only an activated drive without worker threads can be reset in place"
+            )),
+        }
+    }
+
+    /// Whether the guest can write this drive.
+    pub fn is_writable(&self) -> bool {
+        !self.config.is_read_only
+    }
+
+    /// The open host file backing this drive (inline data path only).
+    pub fn backing_file(&mut self) -> Option<&std::fs::File> {
+        self.inline_worker()
+            .map(|worker| worker.resources.disk.file_engine.file())
+    }
+
+    /// Start (or restart) logging the ranges the guest writes.
+    pub fn start_write_log(&mut self) {
+        if let Some(worker) = self.inline_worker() {
+            worker.resources.written_since_mark = Some(WriteLog::default());
+        }
+    }
+
+    /// The ranges written since `start_write_log`, logging anew from now.
+    pub fn take_write_log(&mut self) -> Option<WriteLog> {
+        self.inline_worker().and_then(|worker| {
+            worker
+                .resources
+                .written_since_mark
+                .replace(WriteLog::default())
+        })
+    }
+
+    /// Put this live drive back to `state` in place, for an in-place reset
+    /// (`crate::reset`): acked features and the queue. The backing file's
+    /// contents are reset separately, by the caller.
+    pub fn reset_to_state(
+        &mut self,
+        state: &VirtioBlockState,
+        mem: &GuestMemoryMmap,
+    ) -> Result<(), VirtioBlockError> {
+        if state.disk_path != self.config.path_on_host {
+            return Err(VirtioBlockError::Persist(PersistError::InvalidInput));
+        }
+        self.acked_features = state.virtio_state.acked_features;
+        let worker = self
+            .inline_worker()
+            .ok_or(VirtioBlockError::Persist(PersistError::InvalidInput))?;
+        let resources = &mut worker.resources;
+        state
+            .virtio_state
+            .reset_queues(
+                VirtioDeviceType::Block,
+                true,
+                &mut [&mut resources.queue],
+                &[&resources.queue_evt],
+                mem,
+            )
+            .map_err(VirtioBlockError::Persist)?;
+        resources.is_io_engine_throttled = false;
+        Ok(())
+    }
 }
 
 impl Persist<'_> for VirtioBlock {
@@ -169,6 +259,7 @@ impl Persist<'_> for VirtioBlock {
                     state.disk_image_format,
                 )?,
                 is_io_engine_throttled: false,
+                written_since_mark: None,
             });
         }
 
@@ -349,6 +440,78 @@ mod tests {
             assert_eq!(restored.queue_config(0), block.queue_config(0));
             assert_eq!(restored.file_engine_type(), engine);
         }
+    }
+
+    #[test]
+    fn test_reset_in_place() {
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(0x1000).unwrap();
+        let mut block = default_block_with_path(
+            disk.as_path().to_str().unwrap().to_string(),
+            FileEngineType::Sync,
+        );
+        // Not activated: no inline data path to reset.
+        block.check_resettable().unwrap_err();
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+        set_queue(&mut block, 0, vq.create_queue());
+        block.set_acked_features(block.avail_features());
+        block.activate(mem.clone(), default_interrupt()).unwrap();
+        block.check_resettable().unwrap();
+        assert!(block.is_writable());
+        let state = block.save();
+
+        // Move the queue and features on, log some writes, then reset.
+        block.start_write_log();
+        {
+            let worker = block.inline_worker().unwrap();
+            worker.resources.queue.next_avail += std::num::Wrapping(3);
+            worker.resources.queue.next_used += std::num::Wrapping(2);
+            worker
+                .resources
+                .written_since_mark
+                .as_mut()
+                .unwrap()
+                .record(0, 512);
+        }
+        block.set_acked_features(0);
+        block.reset_to_state(&state, &mem).unwrap();
+        assert_eq!(block.acked_features(), state.virtio_state.acked_features);
+        assert_eq!(
+            block.resources()[0].queue.save(),
+            state.virtio_state.queues[0]
+        );
+        let log = block.take_write_log().unwrap();
+        assert_eq!(log.ranges, vec![(0, 512)]);
+        assert!(block.take_write_log().unwrap().ranges.is_empty());
+
+        // A state for another drive is refused.
+        let mut other = state.clone();
+        other.disk_path = "/elsewhere".to_string();
+        block.reset_to_state(&other, &mem).unwrap_err();
+    }
+
+    #[test]
+    fn test_write_log_bounded() {
+        let mut log = WriteLog::default();
+        // Sequential and overlapping writes merge.
+        log.record(0, 4096);
+        log.record(4096, 4096);
+        log.record(2048, 1024);
+        log.record(0, 0);
+        assert_eq!(log.ranges, vec![(0, 8192)]);
+        // Scattered writes grow the log up to the cap, then the whole file
+        // is reset and the log stays empty.
+        for i in 1..WriteLog::MAX_RANGES as u64 {
+            log.record(i * 65536, 512);
+        }
+        assert_eq!(log.ranges.len(), WriteLog::MAX_RANGES);
+        assert!(!log.whole);
+        log.record(u64::MAX - 10, 512);
+        assert!(log.whole);
+        assert!(log.ranges.is_empty());
+        log.record(0, 512);
+        assert!(log.ranges.is_empty());
     }
 
     #[test]

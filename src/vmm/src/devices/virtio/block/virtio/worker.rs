@@ -13,6 +13,7 @@ use vmm_sys_util::eventfd::EventFd;
 use super::device::BlockResources;
 use super::io::{BlockIoError, FileEngine, async_io};
 use super::metrics::BlockDeviceMetrics;
+use super::request::RequestType;
 use super::{FinishedRequest, IoErr, ProcessingResult, Request, VirtioBlockError};
 use crate::EventManager;
 use crate::devices::virtio::device::ActiveState;
@@ -153,6 +154,15 @@ impl BlockWorker {
                             break;
                         }
 
+                        if let Some(log) = self.resources.written_since_mark.as_mut() {
+                            match request.r#type {
+                                RequestType::Out => {
+                                    log.record(request.offset(), u64::from(request.data_len))
+                                }
+                                RequestType::Discard => log.set_whole(),
+                                _ => (),
+                            }
+                        }
                         request.process(
                             &mut self.resources.disk,
                             head.index,

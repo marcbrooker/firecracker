@@ -110,6 +110,22 @@ impl GICv3 {
         regs::restore_state(&self.fd, self.its_device.as_ref().unwrap(), mpidrs, state)
     }
 
+    /// Restore `state` into a GIC that has been running (an in-place reset):
+    /// the ITS rejects register writes while enabled, and its tables must be
+    /// read again from the restored guest memory, so it is reset first.
+    pub fn reset_device(&self, mpidrs: &[u64], state: &GicState) -> Result<(), GicError> {
+        let its = self.its_device.as_ref().unwrap();
+        let attr = kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_CTRL,
+            attr: u64::from(kvm_bindings::KVM_DEV_ARM_ITS_CTRL_RESET),
+            addr: 0,
+            flags: 0,
+        };
+        its.set_device_attr(&attr)
+            .map_err(|err| GicError::DeviceAttribute(err, true, attr.group))?;
+        regs::restore_state(&self.fd, its, mpidrs, state)
+    }
+
     pub fn init_device_attributes(gic_device: &Self) -> Result<(), GicError> {
         // Setting up the distributor attribute.
         // We are placing the GIC below 1GB so we need to subtract the size of the distributor.

@@ -797,6 +797,13 @@ impl KvmVcpu {
         self.fd.set_tsc_khz(tsc_freq).map_err(SetTscError)
     }
 
+    /// Put a paused vCPU back to `state` in place (an in-place reset). On
+    /// x86_64 restoring state does not re-initialize the vCPU, so this is
+    /// [`Self::restore_state`].
+    pub fn reset_to_state(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
+        self.restore_state(state)
+    }
+
     /// Use provided state to populate KVM internal state.
     pub fn restore_state(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
         // Ordering requirements:

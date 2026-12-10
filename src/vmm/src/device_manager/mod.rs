@@ -803,6 +803,44 @@ impl DeviceManager {
         }
     }
 
+    /// Why the devices cannot be reset in place (`crate::reset`), if they cannot.
+    pub fn check_resettable(&self) -> Result<(), String> {
+        match &self.virtio_devices {
+            VirtioDevices::Mmio(mmio) => mmio.check_resettable(),
+            _ => Err("only devices on the MMIO transport can be reset".into()),
+        }
+    }
+
+    /// Call `f(drive_id, device)` for every writable virtio-block drive.
+    pub fn for_each_writable_drive(
+        &self,
+        f: impl FnMut(
+            &str,
+            &mut crate::devices::virtio::block::virtio::VirtioBlock,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match &self.virtio_devices {
+            VirtioDevices::Mmio(mmio) => mmio.for_each_writable_drive(f),
+            _ => Err("only devices on the MMIO transport can be reset".into()),
+        }
+    }
+
+    /// Put the virtio devices back to `state` in place (`crate::reset`).
+    /// Non-virtio devices (serial, RTC, GPIO) keep their current state.
+    /// Returns the number of network frames dropped from the backends.
+    pub fn reset_virtio_to(
+        &self,
+        state: &DevicesState,
+        mem: &GuestMemoryMmap,
+    ) -> Result<usize, String> {
+        match (&self.virtio_devices, &state.virtio_state) {
+            (VirtioDevices::Mmio(mmio), VirtioDevicesState::Mmio(states)) => {
+                mmio.reset_to(states, mem)
+            }
+            _ => Err("only devices on the MMIO transport can be reset".into()),
+        }
+    }
+
     /// Returns true if the given virtio device is a root block or pmem device.
     fn is_root_device(device: &dyn VirtioDevice) -> bool {
         if let Some(block) = device.as_any().downcast_ref::<Block>() {

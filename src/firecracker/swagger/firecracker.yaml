@@ -1033,6 +1033,64 @@ paths:
           schema:
             $ref: "#/definitions/Error"
 
+  /snapshot/reset-mark:
+    put:
+      summary: Marks the paused microVM's state as its in-place reset point.
+      description:
+        Records the vCPU, interrupt controller and device state, a copy of
+        guest memory and a reflink copy of every writable drive, replacing
+        any earlier mark. The microVM must be paused. aarch64 only; only
+        MMIO virtio-block (Sync engine) and virtio-net devices are supported.
+      operationId: markResetPoint
+      parameters:
+        - name: body
+          in: body
+          description: Optional mark parameters.
+          required: false
+          schema:
+            $ref: "#/definitions/MarkParams"
+      responses:
+        204:
+          description: Reset point marked
+        400:
+          description: The reset point cannot be marked
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
+  /snapshot/reset:
+    put:
+      summary: Puts the paused microVM back to its reset point, in place.
+      description:
+        Copies back the guest pages and drive ranges written since the
+        mark and restores vCPU, interrupt controller and virtio device
+        state, without a new process or snapshot load. Frames waiting in
+        network backends are dropped. The microVM stays paused.
+      operationId: resetToMark
+      parameters:
+        - name: body
+          in: body
+          description: Optional reset parameters.
+          required: false
+          schema:
+            $ref: "#/definitions/ResetParams"
+      responses:
+        200:
+          description: The microVM was reset
+          schema:
+            $ref: "#/definitions/ResetStats"
+        400:
+          description: The microVM cannot be reset
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
   /version:
     get:
       summary: Gets the Firecracker version.
@@ -2155,6 +2213,63 @@ definitions:
           The new path of the pmem device's backing file. The file must have the
           same contents as the device's backing file when the snapshot was
           created.
+
+  MarkParams:
+    type: object
+    description: Parameters of an in-place reset mark.
+    properties:
+      hot_pages:
+        type: boolean
+        default: false
+        description:
+          Leave pages written in any of the last 8 reset cycles writable, so
+          the guest takes no write-protect fault on them, and compare them with
+          their marked contents on every reset instead. Turns on KVM's manual
+          dirty-log protection for the rest of the microVM's life.
+
+  ResetParams:
+    type: object
+    description: Parameters of an in-place reset.
+    properties:
+      dirty_bitmap_path:
+        type: string
+        description:
+          If set, Firecracker writes the pages this reset copied back to this
+          file. For each guest memory region, its index and word count (u32
+          LE each), then its bitmap (u64 LE words, bit i = page i of the
+          region).
+
+  ResetStats:
+    type: object
+    description: What an in-place reset did.
+    properties:
+      pages:
+        type: integer
+        description: Guest pages copied back.
+      dropped_frames:
+        type: integer
+        description: Network frames dropped from the backends.
+      memory_us:
+        type: integer
+        description: Time spent on guest memory, in microseconds.
+      disk_bytes:
+        type: integer
+        description: Bytes of drive data copied back.
+      disks_us:
+        type: integer
+        description: Time spent on drives, in microseconds.
+      machine_us:
+        type: integer
+        description: Time spent on devices, vCPUs and the interrupt controller, in microseconds.
+      compared:
+        type: integer
+        description: With hot_pages, hot pages compared with their marked contents.
+      hot:
+        type: integer
+        description: With hot_pages, pages left writable for the next cycle.
+      faulted:
+        type: integer
+        description: With hot_pages, written pages that were write-protected (each cost the guest a fault).
 
   SnapshotLoadParams:
     type: object
