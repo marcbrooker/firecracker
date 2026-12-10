@@ -80,14 +80,14 @@ pub fn its_restore_tables(its_fd: &DeviceFd) -> Result<(), GicError> {
 }
 
 /// ITS registers that we save/restore during snapshot
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItsRegisterState {
-    iidr: u64,
-    cbaser: u64,
-    creadr: u64,
-    cwriter: u64,
-    baser: [u64; 8],
-    ctlr: u64,
+    pub(crate) iidr: u64,
+    pub(crate) cbaser: u64,
+    pub(crate) creadr: u64,
+    pub(crate) cwriter: u64,
+    pub(crate) baser: [u64; 8],
+    pub(crate) ctlr: u64,
 }
 
 impl ItsRegisterState {
@@ -105,6 +105,18 @@ impl ItsRegisterState {
         state.iidr = its_read_register(its_fd, GITS_IIDR)?;
 
         Ok(state)
+    }
+
+    /// Whether the ITS's registers now are those in `self`: the guest has
+    /// not consumed a command or changed a table base since, so (with no
+    /// device issuing MSIs) its mappings are those of `self` too. The
+    /// command queue's read and write offsets only wrap after a whole
+    /// queue of commands, so a guest that issues exactly a multiple of the
+    /// queue's length goes unseen.
+    pub fn matches(&self, its_fd: &DeviceFd) -> Result<bool, GicError> {
+        let mut now = ItsRegisterState::save(its_fd)?;
+        now.iidr = self.iidr;
+        Ok(now == *self)
     }
 
     /// Restore ITS state

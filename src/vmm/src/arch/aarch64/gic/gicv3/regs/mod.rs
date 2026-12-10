@@ -52,10 +52,10 @@ pub fn clear_irq_state(gic_device: &DeviceFd, mpidrs: &[u64]) -> Result<(), GicE
     Ok(())
 }
 
-/// Restore the state of the GIC device.
-pub fn restore_state(
+/// Restore the distributor, redistributor and CPU interface registers of
+/// `state`, not the ITS.
+pub fn restore_irq_state(
     gic_device: &DeviceFd,
-    its_device: &DeviceFd,
     mpidrs: &[u64],
     state: &GicState,
 ) -> Result<(), GicError> {
@@ -68,7 +68,17 @@ pub fn restore_state(
         redist_regs::set_redist_regs(gic_device, *mpidr, &vcpu_state.rdist)?;
         icc_regs::set_icc_regs(gic_device, *mpidr, &vcpu_state.icc)?;
     }
+    Ok(())
+}
 
+/// Restore the state of the GIC device.
+pub fn restore_state(
+    gic_device: &DeviceFd,
+    its_device: &DeviceFd,
+    mpidrs: &[u64],
+    state: &GicState,
+) -> Result<(), GicError> {
+    restore_irq_state(gic_device, mpidrs, state)?;
     state
         .its_state
         .as_ref()
@@ -167,6 +177,15 @@ mod tests {
         let active = 0u32;
         access(gicd_isactiver_spi, &active, false);
         assert_eq!(active, 0b100);
+
+        // The ITS has not been touched since the save; then it has. (KVM
+        // normalizes some fields on write, so compare with a fresh save.)
+        let its_state = ItsRegisterState::save(its_fd).unwrap();
+        assert!(its_state.matches(its_fd).unwrap());
+        // As if the guest had queued a command since the mark.
+        let mut marked = ItsRegisterState::save(its_fd).unwrap();
+        marked.cwriter += 0x20;
+        assert!(!marked.matches(its_fd).unwrap());
 
         clear_irq_state(gic_fd, &mpidr).unwrap();
         restore_state(gic_fd, its_fd, &mpidr, &state).unwrap();
