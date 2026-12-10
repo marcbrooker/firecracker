@@ -1,0 +1,18 @@
+[package]
+name = "policy-vm-guest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "policy-vm-guest"
+path = "src/main.rs"
+
+[dependencies]
+proto = { package = "policy-vm-proto", path = "../proto" }
+box-shell.workspace = true
+strands-shell.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+libc.workspace = true

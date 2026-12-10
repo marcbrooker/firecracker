@@ -1,0 +1,28 @@
+// The prototype's policy. The Shell's own commands may run, except curl;
+// its in-memory /tmp may be used; and `uname` runs at most 3 times an hour,
+// a history rule whose state lives on the host and survives every reset.
+
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("no_network_tools")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when { context.input.program == "curl" };
+
+@id("tmp_files")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete"], resource)
+when { context.input.path like "/tmp/*" || context.input.path == "/tmp" };
+
+@id("cap_uname")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when { context.input.program == "uname" }
+when temporal {
+  exists (n: Long). (
+    (count for (t: Timepoint). where (
+      formerly within 3600s (
+        Box::Action::"shell:exec"::request{ input.program: "uname" } && tp(t)
+      )
+    )) == n
+    && n > 3
+  )
+};

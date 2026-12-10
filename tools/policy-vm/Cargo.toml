@@ -1,0 +1,22 @@
+# Prototype: Strands Box's Shell layer in a Firecracker microVM, reset between
+# requests, with the Dogwood policy engine and its history on the host.
+# Its own workspace, so it stays out of Firecracker's.
+[workspace]
+resolver = "3"
+members = ["proto", "guest", "host"]
+
+[workspace.dependencies]
+box-shell = { package = "strands-box-shell", git = "https://github.com/strands-agents/box", rev = "f2dbb81d98a63c9a832996c9288cbb807c52e47f" }
+policy = { package = "strands-box-policy", git = "https://github.com/strands-agents/box", rev = "f2dbb81d98a63c9a832996c9288cbb807c52e47f", features = ["shell-adapter"] }
+strands-shell = { git = "https://github.com/strands-agents/shell", rev = "754a534e49f54c9a02e76331280a10fd545fa2c3", default-features = false }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
