@@ -20,9 +20,10 @@
 //! - Memory served by a userfaultfd handler, when the handler serves a page
 //!   from the snapshot again after Firecracker removes it
 //!   (`MarkParams::uffd_refetch`): a page the handler has not served yet is
-//!   not copied. A reset hands such a page back to the handler with
-//!   `MADV_DONTNEED`, and the guest's next access faults it in from the
-//!   snapshot again.
+//!   not copied. The first reset that finds such a page written drops it
+//!   with `MADV_DONTNEED` and reads it back, so the handler serves it from
+//!   the snapshot again, and keeps that copy for later resets
+//!   ([`Pristine::refetch`]).
 //! - Everything else (shared memfd, hugetlbfs, UFFD without refetch, no
 //!   pagemap access) is copied in full.
 //!
@@ -331,6 +332,46 @@ impl Pristine {
         }
     }
 
+    /// Fetch pages `p..p + k`, which go back to the userfaultfd handler,
+    /// once: drop them from guest memory at `dst` (their first page), read
+    /// them back, which makes the handler serve them from the snapshot, and
+    /// keep that copy, so later resets copy them back instead.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be the page-aligned host address of page `p` of this
+    /// region's guest memory, valid for `k` pages and not otherwise in use
+    /// (the guest paused, device emulation stopped).
+    pub(crate) unsafe fn refetch(
+        &mut self,
+        p: usize,
+        k: usize,
+        dst: *mut u8,
+    ) -> std::io::Result<()> {
+        let page = self.page;
+        // SAFETY: the caller's contract; the range is guest memory.
+        if unsafe { libc::madvise(dst.cast(), k * page, libc::MADV_DONTNEED) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for j in 0..k {
+            assert_eq!(self.index[p + j], FROM_BASE);
+            // Reading the page faults it in from the handler.
+            // SAFETY: the caller's contract.
+            let src = unsafe { dst.add(j * page) };
+            // SAFETY: as above; `src` is page aligned.
+            if unsafe { is_zero(src, page) } {
+                self.index[p + j] = ZERO_PAGE;
+                continue;
+            }
+            let next = self.copies.len() / page;
+            // SAFETY: as above.
+            self.copies
+                .extend_from_slice(unsafe { std::slice::from_raw_parts(src, page) });
+            self.index[p + j] = u32::try_from(next).unwrap();
+        }
+        Ok(())
+    }
+
     fn reads_zero(&self, p: usize) -> bool {
         self.index[p] == ZERO_PAGE
             || (self.index[p] == FROM_BASE && matches!(self.base, Base::Zero))
@@ -488,5 +529,14 @@ mod tests {
         assert_eq!(lazy.page(1).unwrap(), vec![7; page]);
         assert!(lazy.page(0).is_none());
         assert_eq!(lazy.run(2, PAGES), (Source::Refetch, PAGES - 2));
+        // Refetching keeps what the memory reads after the drop (here, with
+        // no handler, zero; page 3 is written first to show it is dropped).
+        let mut lazy = lazy;
+        write_page(&region, 3, 5);
+        // SAFETY: page 2 of `region`, which nothing else uses.
+        unsafe { lazy.refetch(2, 2, region.inner.as_ptr().add(2 * page)) }.unwrap();
+        assert_eq!(lazy.page(3).unwrap(), vec![0; page]);
+        assert_eq!(read_page(&region, 3), vec![0; page]);
+        assert_eq!(lazy.copied_pages(), 1);
     }
 }

@@ -2233,9 +2233,10 @@ definitions:
           Guest memory is served by a page fault handler that serves a page
           from the snapshot again after Firecracker removes it
           (UFFD_EVENT_REMOVE), as uffd_layered_handler does. The mark then
-          copies only the pages the handler has served, and a reset gives the
-          others back with MADV_DONTNEED. Without it the mark reads, and so
-          loads, all of guest memory.
+          copies only the pages the handler has served; the first reset that
+          finds one of the others written fetches it from the handler again
+          and keeps it. Without it the mark reads, and so loads, all of guest
+          memory.
 
   ResetParams:
     type: object
@@ -2282,7 +2283,7 @@ definitions:
         description: With hot_pages, written pages that were write-protected (each cost the guest a fault).
       refetched:
         type: integer
-        description: With uffd_refetch, pages handed back to the page fault handler.
+        description: With uffd_refetch, pages fetched from the page fault handler again.
 
   SnapshotLoadParams:
     type: object

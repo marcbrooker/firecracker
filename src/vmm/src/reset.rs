@@ -62,8 +62,9 @@ const FICLONE: libc::c_ulong = 0x4004_9409;
 pub struct ResetPoint {
     state: MicrovmState,
     vcpus: Vec<Arc<VcpuState>>,
-    /// Guest memory at the mark, one per region (see `pristine`).
-    pristine: Vec<Pristine>,
+    /// Guest memory at the mark, one per region (see `pristine`). A reset
+    /// adds the pages it first fetches from a userfaultfd handler.
+    pristine: std::sync::Mutex<Vec<Pristine>>,
     /// Pages dirty (against the node the VM runs from) at the mark. Pending
     /// for the next diff snapshot again after every reset (`dirty_base`).
     base_dirty: DirtyBitmap,
@@ -151,7 +152,13 @@ fn reset_memory(
     if let Some(path) = &params.dirty_bitmap_path {
         write_bitmap(path, &dirty).map_err(|e| err(format!("{}: {e}", path.display())))?;
     }
-    for ((region, bits), src) in kvm_vm.guest_memory().iter().zip(&dirty).zip(&rp.pristine) {
+    let mut pristine = rp.pristine.lock().expect("Poisoned lock");
+    for ((region, bits), src) in kvm_vm
+        .guest_memory()
+        .iter()
+        .zip(&dirty)
+        .zip(pristine.iter_mut())
+    {
         for (i, (slot, plugged)) in region.slots().enumerate() {
             if !plugged {
                 continue;
@@ -172,10 +179,22 @@ fn reset_memory(
                 }
                 let mut q = start;
                 while q < p {
-                    let (source, k) = src.run(base / page + q, p - q);
-                    // SAFETY: pages `q..q + k` are within the slot; the guest
-                    // is paused and device emulation is stopped.
-                    unsafe { put_back(dst.add(q * page), k * page, &source, stats)? };
+                    let (refetch, k) = match src.run(base / page + q, p - q) {
+                        (Source::Refetch, k) => (true, k),
+                        (source, k) => {
+                            // SAFETY: pages `q..q + k` are within the slot;
+                            // the guest is paused and device emulation is
+                            // stopped.
+                            unsafe { put_back(dst.add(q * page), k * page, &source) };
+                            (false, k)
+                        }
+                    };
+                    if refetch {
+                        // SAFETY: as above.
+                        unsafe { src.refetch(base / page + q, k, dst.add(q * page)) }
+                            .map_err(|e| err(format!("refetching from the uffd handler: {e}")))?;
+                        stats.refetched += k as u64;
+                    }
                     q += k;
                 }
                 stats.pages += (p - start) as u64;
@@ -236,8 +255,9 @@ fn reset_memory_hot(
     // Per slot: (slot, pages, bitmap of pages to write-protect again).
     let mut clears: Vec<(u32, usize, Vec<u64>)> = Vec::new();
     let mut any_logged: Option<(usize, usize)> = None;
+    let mut pristine = rp.pristine.lock().expect("Poisoned lock");
     for (r, (region, region_logs)) in guest_memory.iter().zip(logs).enumerate() {
-        let src = &rp.pristine[r];
+        let src = &mut pristine[r];
         let hist_r = &mut hot[r];
         for (slot_nr, i, mut log) in region_logs {
             let slot = region.mem_slot(slot_nr);
@@ -267,39 +287,42 @@ fn reset_memory_hot(
                 for (j, h) in hist.iter_mut().enumerate() {
                     let b = 1u64 << j;
                     let mut written = false;
-                    let old_unknown =
-                        bits[w] & b != 0 && src.page(first_page + first + j).is_none();
+                    let pg = first_page + first + j;
                     if bits[w] & b != 0 {
                         let off = (first + j) * page;
-                        // SAFETY: `off + page` is within the slot, and `base +
-                        // off + page` within `src`; the guest is paused.
-                        let cur = unsafe { std::slice::from_raw_parts(dst.add(off), page) };
-                        let old = src.page(first_page + first + j);
-                        match old {
-                            // Not known here: the handler has it.
-                            None => written = true,
-                            Some(old) if *h != 0 => {
+                        if src.page(pg).is_none() {
+                            // Not known yet: the handler has it. Fetch it
+                            // from the handler once, which also puts it back.
+                            // SAFETY: page `pg` is within the slot at `off`;
+                            // the guest is paused.
+                            unsafe { src.refetch(pg, 1, dst.add(off)) }.map_err(|e| {
+                                err(format!("refetching from the uffd handler: {e}"))
+                            })?;
+                            stats.refetched += 1;
+                            written = true;
+                        } else {
+                            // SAFETY: `off + page` is within the slot; the
+                            // guest is paused.
+                            let cur = unsafe { std::slice::from_raw_parts(dst.add(off), page) };
+                            let old = src.page(pg).unwrap();
+                            if *h != 0 {
                                 stats.compared += 1;
                                 written = cur != old;
-                            }
-                            Some(_) => {
+                            } else {
                                 written = true;
                                 stats.faulted += 1;
                             }
+                            if written {
+                                let (source, _) = src.run(pg, 1);
+                                // SAFETY: as above.
+                                unsafe { put_back(dst.add(off), page, &source) };
+                            }
                         }
                         if written {
-                            let (source, _) = src.run(first_page + first + j, 1);
-                            // SAFETY: as above.
-                            unsafe { put_back(dst.add(off), page, &source, stats)? };
                             stats.pages += 1;
                         }
                     }
                     *h = (*h << 1) | u8::from(written);
-                    if old_unknown {
-                        // A page handed back to the handler cannot be
-                        // compared, so it never stays hot.
-                        *h = 0;
-                    }
                     if *h != 0 {
                         stats.hot += 1;
                     } else if *log_w & b != 0 {
@@ -337,32 +360,15 @@ fn reset_memory_hot(
 ///
 /// `dst..dst + len` must be page-aligned guest memory, not otherwise in use
 /// (the guest paused, device emulation stopped), and a `Bytes` source must
-/// hold `len` bytes.
-unsafe fn put_back(
-    dst: *mut u8,
-    len: usize,
-    source: &Source<'_>,
-    stats: &mut ResetStats,
-) -> Result<(), VmmError> {
+/// hold `len` bytes. `Refetch` sources go through `Pristine::refetch`.
+unsafe fn put_back(dst: *mut u8, len: usize, source: &Source<'_>) {
     match source {
         // SAFETY: the caller's contract.
         Source::Bytes(bytes) => unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) },
         // SAFETY: the caller's contract.
         Source::Zero => unsafe { std::ptr::write_bytes(dst, 0, len) },
-        Source::Refetch => {
-            // The handler serves these pages from the snapshot again on the
-            // guest's next access.
-            // SAFETY: the caller's contract; the range is guest memory.
-            if unsafe { libc::madvise(dst.cast(), len, libc::MADV_DONTNEED) } != 0 {
-                return Err(err(format!(
-                    "MADV_DONTNEED: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            stats.refetched += (len / host_page_size()) as u64;
-        }
+        Source::Refetch => unreachable!("refetched pages are fetched, not put back"),
     }
-    Ok(())
 }
 
 /// Write `bitmap` as documented on [`ResetParams::dirty_bitmap_path`].
@@ -499,7 +505,7 @@ impl Vmm {
         self.reset_point = Some(Box::new(ResetPoint {
             state,
             vcpus,
-            pristine,
+            pristine: std::sync::Mutex::new(pristine),
             base_dirty,
             disks,
             hot: params.hot_pages.then(|| std::sync::Mutex::new(hot)),

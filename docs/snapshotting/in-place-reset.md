@@ -72,12 +72,13 @@ The mark copies only the guest pages it cannot get back another way, found from
 - **Restored with the UFFD backend**, when the page fault handler serves a page
   from the snapshot again after Firecracker removes it, and the mark is given
   `{"uffd_refetch": true}`. The mark copies only the pages the handler has
-  served. A reset hands the other written pages back with `MADV_DONTNEED`, and
-  the guest's next access faults them in from the snapshot again. Each such
-  `madvise` waits for the handler to read its `UFFD_EVENT_REMOVE`.
-  `uffd_layered_handler` behaves this way; the documented contract for balloon
-  removes (serve zeros afterwards) does not, so do not set `uffd_refetch` with a
-  handler that follows it, or the reset hands the guest zeros.
+  served. The first reset that finds one of the others written drops it with
+  `MADV_DONTNEED` and reads it back, so the handler serves it from the snapshot
+  again, and keeps that copy for later resets. Each such `madvise` waits for the
+  handler to read its `UFFD_EVENT_REMOVE`. `uffd_layered_handler` behaves this
+  way; the documented contract for balloon removes (serve zeros afterwards) does
+  not, so do not set `uffd_refetch` with a handler that follows it, or the reset
+  hands the guest zeros.
 - **Otherwise** (UFFD without `uffd_refetch`, shared memfd or hugetlbfs memory,
   or no access to `/proc/self/pagemap`), all of guest memory is read, which
   under UFFD loads every page from the handler.

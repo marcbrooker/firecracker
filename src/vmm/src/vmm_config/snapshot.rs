@@ -51,9 +51,10 @@ pub struct MarkParams {
     pub hot_pages: bool,
     /// The userfaultfd handler serving guest memory serves a page from the
     /// snapshot again after Firecracker removes it (`UFFD_EVENT_REMOVE`).
-    /// The mark then copies only the pages the handler has served, and a
-    /// reset gives the others back with `MADV_DONTNEED` instead of copying
-    /// them. Without it the mark reads, and so loads, all of guest memory.
+    /// The mark then copies only the pages the handler has served. The
+    /// first reset that finds one of the others written fetches it from
+    /// the handler again (`MADV_DONTNEED`, then a read) and keeps it.
+    /// Without it the mark reads, and so loads, all of guest memory.
     #[serde(default)]
     pub uffd_refetch: bool,
 }
