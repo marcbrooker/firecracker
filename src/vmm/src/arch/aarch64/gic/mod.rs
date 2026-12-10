@@ -175,6 +175,21 @@ impl GICDevice {
             Self::V3(x) => x.reset_device(mpidrs, state),
         }
     }
+
+    /// For each vCPU in `mpidrs`, whether one of its arch timer interrupts
+    /// (PPIs 26, 27, 29 and 30) is active: an in-place reset must then
+    /// re-initialize the vCPU (see `KvmVcpu::reset_to_state`). Always false
+    /// on GICv2, whose in-place reset is not supported.
+    pub fn timer_active(&self, mpidrs: &[u64]) -> Result<Vec<bool>, GicError> {
+        const TIMER_PPIS: u32 = (1 << 26) | (1 << 27) | (1 << 29) | (1 << 30);
+        match self {
+            Self::V2(_) => Ok(vec![false; mpidrs.len()]),
+            Self::V3(x) => Ok(gicv3::regs::active_sgi_ppi(x.device_fd(), mpidrs)?
+                .into_iter()
+                .map(|a| a & TIMER_PPIS != 0)
+                .collect()),
+        }
+    }
 }
 
 /// Create a GIC device.

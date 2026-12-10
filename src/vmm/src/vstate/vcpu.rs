@@ -303,7 +303,7 @@ impl Vcpu {
                     )))
                     .expect("vcpu channel unexpectedly closed");
             }
-            Ok(VcpuEvent::ResetState(_)) => {
+            Ok(VcpuEvent::ResetState(..)) => {
                 self.response_sender
                     .send(VcpuResponse::NotAllowed(String::from(
                         "reset is unavailable while running",
@@ -380,8 +380,8 @@ impl Vcpu {
 
                 VcpuRunState::Paused
             }
-            Ok(VcpuEvent::ResetState(state)) => {
-                let response = match self.kvm_vcpu.reset_to_state(&state) {
+            Ok(VcpuEvent::ResetState(state, reinit)) => {
+                let response = match self.kvm_vcpu.reset_to_state(&state, reinit) {
                     Ok(()) => VcpuResponse::StateReset,
                     Err(err) => VcpuResponse::Error(VcpuError::VcpuResponse(err)),
                 };
@@ -557,7 +557,9 @@ pub enum VcpuEvent {
     DumpCpuConfig,
     /// Put a paused, already-initialized vCPU back to this saved state, in
     /// place (an in-place reset, `crate::reset`).
-    ResetState(std::sync::Arc<VcpuState>),
+    /// The flag asks for the vCPU to be re-initialized first (aarch64: see
+    /// `KvmVcpu::reset_to_state`).
+    ResetState(std::sync::Arc<VcpuState>, bool),
 }
 
 /// List of responses that the Vcpu reports.
