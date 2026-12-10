@@ -8,7 +8,7 @@ use std::fmt::Debug;
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::devices::virtio::device::{DeviceState, VirtioDeviceType};
+use crate::devices::virtio::device::{DeviceState, VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::persist::VirtioDeviceState;
 use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
 use crate::snapshot::Persist;
@@ -125,6 +125,47 @@ where
     }
 }
 
+impl<B> Vsock<B>
+where
+    B: VsockBackend + 'static + Debug,
+{
+    /// Put this live device back to `state` in place, for an in-place reset
+    /// (`crate::reset`). The queues, features and the transport-reset gate go
+    /// back to the mark, and every connection the backend holds is closed:
+    /// the guest's side of it went back with guest memory.
+    ///
+    /// The mark itself (like a snapshot) published a `TRANSPORT_RESET` event
+    /// through `prepare_save`, so the state holds that event unacknowledged;
+    /// after each reset the guest acknowledges it again on resume and starts
+    /// with no connections, as the backend now does. Returns how many
+    /// connections were closed.
+    pub fn reset_to_state(
+        &mut self,
+        state: &VsockFrontendState,
+        mem: &GuestMemoryMmap,
+    ) -> Result<usize, crate::devices::virtio::persist::PersistError> {
+        if state.cid != self.cid() {
+            return Err(crate::devices::virtio::persist::PersistError::InvalidInput);
+        }
+        let activated = self.is_activated();
+        let (queues, events) = (&mut self.queues, &self.queue_events);
+        let mut queues: Vec<&mut _> = queues.iter_mut().collect();
+        let events: Vec<&_> = events.iter().collect();
+        state.virtio_state.reset_queues(
+            VirtioDeviceType::Vsock,
+            activated,
+            &mut queues,
+            &events,
+            mem,
+        )?;
+        self.acked_features = state.virtio_state.acked_features;
+        self.pending_event_ack = state.pending_event_ack;
+        self.rx_packet.clear();
+        self.tx_packet.clear();
+        Ok(self.backend.drop_connections())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::device::AVAIL_FEATURES;
@@ -171,6 +212,27 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(restored.pending_event_ack, armed);
         }
+    }
+
+    #[test]
+    fn test_reset_to_state() {
+        let mut ctx = TestContext::new();
+        ctx.device.acked_features = AVAIL_FEATURES;
+        ctx.device.pending_event_ack = true;
+        let mark = ctx.device.save();
+
+        // The guest acked the transport reset and renegotiated since the mark.
+        ctx.device.pending_event_ack = false;
+        ctx.device.acked_features = 0;
+        let mem = ctx.mem.clone();
+        assert_eq!(ctx.device.reset_to_state(&mark, &mem).unwrap(), 0);
+        assert!(ctx.device.pending_event_ack);
+        assert_eq!(ctx.device.acked_features, AVAIL_FEATURES);
+
+        // A state for another CID is not this device's.
+        let mut other = ctx.device.save();
+        other.cid += 1;
+        ctx.device.reset_to_state(&other, &mem).unwrap_err();
     }
 
     #[test]

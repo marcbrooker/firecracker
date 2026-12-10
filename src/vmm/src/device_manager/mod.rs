@@ -827,12 +827,13 @@ impl DeviceManager {
 
     /// Put the virtio devices back to `state` in place (`crate::reset`).
     /// Non-virtio devices (serial, RTC, GPIO) keep their current state.
-    /// Returns the number of network frames dropped from the backends.
+    /// Returns the number of network frames dropped from the backends, and
+    /// the number of vsock connections closed.
     pub fn reset_virtio_to(
         &self,
         state: &DevicesState,
         mem: &GuestMemoryMmap,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, usize), String> {
         match (&self.virtio_devices, &state.virtio_state) {
             (VirtioDevices::Mmio(mmio), VirtioDevicesState::Mmio(states)) => {
                 mmio.reset_to(states, mem)
