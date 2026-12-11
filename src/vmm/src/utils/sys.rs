@@ -219,9 +219,23 @@ pub(crate) fn kvm_clear_dirty_log(
         ..Default::default()
     };
     arg.__bindgen_anon_1.dirty_bitmap = bitmap.as_mut_ptr().cast();
-    // SAFETY: the kernel reads `npages` bits of `bitmap`, checked above to
-    // be there, and `arg` outlives the call; the result is checked.
-    let ret = unsafe { libc::ioctl(vm_fd, dirty_log_ioctls::KVM_CLEAR_DIRTY_LOG() as _, &arg) };
+    // SAFETY: `arg` points at `bitmap`, checked above to hold its
+    // `num_pages` bits, and both outlive the call.
+    unsafe { clear_dirty_log_ioctl(vm_fd, &arg) }
+}
+
+/// The `KVM_CLEAR_DIRTY_LOG` ioctl itself.
+///
+/// # Safety
+///
+/// `arg`'s bitmap must be valid for reads of `num_pages` bits, rounded up
+/// to whole `u64`s (the kernel reads it in longs).
+unsafe fn clear_dirty_log_ioctl(
+    vm_fd: RawFd,
+    arg: &kvm_bindings::kvm_clear_dirty_log,
+) -> SysResult<()> {
+    // SAFETY: the caller's contract; the result is checked.
+    let ret = unsafe { libc::ioctl(vm_fd, dirty_log_ioctls::KVM_CLEAR_DIRTY_LOG() as _, arg) };
     if ret != 0 { Err(errno()) } else { Ok(()) }
 }
 
@@ -263,8 +277,16 @@ pub(crate) mod stubs {
         }
     }
 
-    fn any_errno() -> i32 {
-        kani::any_where(|e: &i32| *e > 0 && *e < 4096)
+    /// Whether a call may still fail with `EINTR`: once per harness, so the
+    /// retry loops are exercised but stay bounded.
+    static EINTR_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    /// Any errno: `EINTR` at most once, else any other.
+    pub(crate) fn any_errno() -> i32 {
+        if kani::any() && EINTR_LEFT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return libc::EINTR;
+        }
+        kani::any_where(|e: &i32| *e > 0 && *e < 4096 && *e != libc::EINTR)
     }
 
     pub(crate) fn open_tmpfile(_dir: &CStr) -> SysResult<RawFd> {
@@ -379,21 +401,13 @@ pub(crate) mod stubs {
         }
     }
 
-    /// The kernel reads the `npages` bits of `bitmap` it is told to clear.
-    pub(crate) fn kvm_clear_dirty_log(
+    /// The kernel reads the `num_pages` bits of the bitmap, in `u64`s.
+    pub(crate) unsafe fn clear_dirty_log_ioctl(
         _vm_fd: RawFd,
-        _slot: u32,
-        bitmap: &mut [u64],
-        npages: usize,
+        arg: &kvm_bindings::kvm_clear_dirty_log,
     ) -> SysResult<()> {
-        if npages.div_ceil(64) > bitmap.len() {
-            return Err(libc::EINVAL);
-        }
-        let words = npages.div_ceil(64);
-        if words > 0 {
-            let _ = bitmap[0];
-            let _ = bitmap[words - 1];
-        }
+        let bytes = (arg.num_pages as usize).div_ceil(64) * 8;
+        unsafe { touch_read(arg.__bindgen_anon_1.dirty_bitmap.cast(), bytes) };
         if kani::any() {
             Ok(())
         } else {
@@ -410,5 +424,56 @@ pub(crate) mod stubs {
         } else {
             Err(any_errno())
         }
+    }
+}
+
+#[cfg(kani)]
+#[allow(dead_code)] // Avoid warning when using stubs.
+mod verification {
+    use super::*;
+
+    /// The bitmap handed to `KVM_CLEAR_DIRTY_LOG` always holds the pages
+    /// it names: a short one is refused before the ioctl.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(clear_dirty_log_ioctl, stubs::clear_dirty_log_ioctl)]
+    fn verify_kvm_clear_dirty_log() {
+        let words: usize = kani::any_where(|w| *w <= 3);
+        let mut bitmap = vec![0u64; words];
+        let npages: usize = kani::any_where(|n| *n <= 64 * 4);
+        let res = kvm_clear_dirty_log(0, 0, &mut bitmap, npages);
+        if npages.div_ceil(64) > words {
+            assert_eq!(res, Err(libc::EINVAL));
+        }
+        kani::cover!(res.is_ok() && npages > 64, "clears more than one word");
+        kani::cover!(res == Err(libc::EINVAL), "refuses a short bitmap");
+    }
+
+    /// `pread_exact` fills exactly the buffer or fails, whatever the kernel
+    /// returns (short reads, `EINTR`, end of file).
+    #[kani::proof]
+    #[kani::unwind(7)]
+    #[kani::stub(pread, stubs::pread)]
+    fn verify_pread_exact() {
+        let mut buf = [0u8; 4];
+        let len: usize = kani::any_where(|l| *l <= buf.len());
+        // Offsets are file offsets (`off_t`).
+        let offset: u64 = kani::any_where(|o| *o <= i64::MAX as u64 / 2);
+        let res = pread_exact(0, &mut buf[..len], offset);
+        kani::cover!(res.is_ok() && len > 1, "fills a buffer");
+        kani::cover!(res.is_err(), "fails");
+    }
+
+    /// As [`verify_pread_exact`], for `pwrite_all`.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    #[kani::stub(pwrite, stubs::pwrite)]
+    fn verify_pwrite_all() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any_where(|l| *l <= buf.len());
+        let offset: u64 = kani::any_where(|o| *o <= i64::MAX as u64 / 2);
+        let res = pwrite_all(0, &buf[..len], offset);
+        kani::cover!(res.is_ok() && len > 1, "writes a buffer");
+        kani::cover!(res.is_err(), "fails");
     }
 }

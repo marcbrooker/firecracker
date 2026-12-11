@@ -53,11 +53,79 @@ pub fn data_extents(file: &File) -> io::Result<Vec<Extent>> {
         if hole < 0 {
             return Err(io::Error::last_os_error());
         }
+        // A hole at or before its data would not move the loop on.
+        if hole <= data {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
         extents.push((data as u64, hole as u64));
         offset = hole;
     }
 
     Ok(extents)
+}
+
+/// The mappings that build the merged view of `size` bytes from each
+/// layer's data `extents`, oldest layer first: (layer, offset, length).
+/// Every one lies within `[0, size)` and is page aligned, so it may be
+/// mapped `MAP_FIXED` over the reserved area. An extent past `size` (a
+/// layer that grew) or not page aligned is refused: overlaying a partial
+/// page would hide the parent's data for the rest of that page.
+fn plan(
+    size: u64,
+    page_size: u64,
+    extents: &[Vec<Extent>],
+) -> Result<Vec<(usize, usize, usize)>, BadExtent> {
+    let mut maps = Vec::new();
+    for (layer, extents) in extents.iter().enumerate() {
+        for &(start, end) in extents {
+            let bad = |out_of_range| BadExtent {
+                layer,
+                start,
+                end,
+                out_of_range,
+            };
+            if start >= end || end > size {
+                return Err(bad(true));
+            }
+            if !start.is_multiple_of(page_size) || !end.is_multiple_of(page_size) {
+                return Err(bad(false));
+            }
+            maps.push((layer, start as usize, (end - start) as usize));
+        }
+    }
+    Ok(maps)
+}
+
+/// A data extent `plan` refuses. Kept free of formatting so that the
+/// Kani harness for `plan` stays small; `message` builds the error text.
+#[derive(Debug)]
+struct BadExtent {
+    layer: usize,
+    start: u64,
+    end: u64,
+    /// True if the extent leaves `[0, size)`, false if it is only
+    /// misaligned.
+    out_of_range: bool,
+}
+
+impl BadExtent {
+    fn into_io(self, size: u64, page_size: u64) -> io::Error {
+        let BadExtent {
+            layer,
+            start,
+            end,
+            out_of_range,
+        } = self;
+        let msg = if out_of_range {
+            format!("layer {layer}: data extent [{start:#x}, {end:#x}) is outside [0, {size:#x})")
+        } else {
+            format!(
+                "layer {layer}: data extent [{start:#x}, {end:#x}) is not aligned to the \
+                 {page_size}-byte page size"
+            )
+        };
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    }
 }
 
 /// A read-only mapping presenting a stack of layers as one memory image.
@@ -125,49 +193,40 @@ impl LayeredMemory {
             _layers: Vec::new(),
         };
 
-        for (i, layer) in layers.iter().enumerate() {
-            for (start, end) in data_extents(layer)? {
-                // SEEK_HOLE may report the end of file as the end of the last
-                // extent; the file size is page aligned for guest memory, but
-                // be strict anyway: overlaying a partial page would hide the
-                // parent's data for the rest of that page.
-                if start % page_size != 0 || end % page_size != 0 {
+        let extents = layers
+            .iter()
+            .map(data_extents)
+            .collect::<io::Result<Vec<_>>>()?;
+        for (i, start, len) in plan(size as u64, page_size, &extents)
+            .map_err(|bad| bad.into_io(size as u64, page_size))?
+        {
+            // SAFETY: `plan` keeps `[start, start + len)` within the reserved
+            // area of `size` bytes, which we own.
+            let ret = unsafe {
+                libc::mmap(
+                    mem.base.add(start).cast(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED,
+                    layers[i].as_raw_fd(),
+                    start as i64,
+                )
+            };
+            if ret == libc::MAP_FAILED {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOMEM) {
                     return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
+                        io::ErrorKind::OutOfMemory,
                         format!(
-                            "layer {i}: data extent [{start:#x}, {end:#x}) is not aligned to the \
-                             {page_size}-byte page size"
+                            "mapping layer {i} failed after {} extents; the chain is probably \
+                             too fragmented for vm.max_map_count - squash it: {err}",
+                            mem.extent_count
                         ),
                     ));
                 }
-                // SAFETY: [start, end) lies within the reserved area because
-                // every layer has exactly `size` bytes, and we own the area.
-                let ret = unsafe {
-                    libc::mmap(
-                        mem.base.add(start as usize).cast(),
-                        (end - start) as usize,
-                        libc::PROT_READ,
-                        libc::MAP_PRIVATE | libc::MAP_FIXED,
-                        layer.as_raw_fd(),
-                        start as i64,
-                    )
-                };
-                if ret == libc::MAP_FAILED {
-                    let err = io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::ENOMEM) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            format!(
-                                "mapping layer {i} failed after {} extents; the chain is probably \
-                                 too fragmented for vm.max_map_count - squash it: {err}",
-                                mem.extent_count
-                            ),
-                        ));
-                    }
-                    return Err(err);
-                }
-                mem.extent_count += 1;
+                return Err(err);
             }
+            mem.extent_count += 1;
         }
 
         mem._layers = layers;
@@ -359,5 +418,48 @@ mod tests {
         let mem = LayeredMemory::new(vec![open(&root)]).unwrap();
         assert_eq!(mem.extent_count, 0);
         assert!(mem.as_slice().iter().all(|&b| b == 0));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// Every mapping `plan` returns lies within the reserved area and is
+    /// page aligned, whatever extents the layers report; each one is
+    /// mapped over `base + start` for `len` bytes, `MAP_FIXED`.
+    ///
+    /// The page size is fixed at 4 KiB: a symbolic divisor makes CBMC's
+    /// problem too large, and `plan` treats every page size alike. Two
+    /// layers with two and one extents cover an extent after an accepted
+    /// one and an extent in a later layer.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_plan() {
+        const PAGE: u64 = 4096;
+        let size: u64 = kani::any();
+        let extents = vec![
+            vec![(kani::any(), kani::any()), (kani::any(), kani::any())],
+            vec![(kani::any(), kani::any())],
+        ];
+        let page_size = PAGE;
+        let res = plan(size, page_size, &extents);
+        if let Err(bad) = &res {
+            assert!(bad.layer < extents.len());
+        }
+        if let Ok(maps) = &res {
+            for &(i, start, len) in maps {
+                assert!(i < extents.len());
+                assert!(len > 0);
+                assert!(start as u64 + len as u64 <= size);
+                assert!((start as u64).is_multiple_of(page_size));
+                assert!((len as u64).is_multiple_of(page_size));
+            }
+        }
+        kani::cover!(
+            res.as_ref().is_ok_and(|m| m.len() == 3),
+            "maps every extent"
+        );
+        kani::cover!(res.is_err(), "refuses an extent");
     }
 }

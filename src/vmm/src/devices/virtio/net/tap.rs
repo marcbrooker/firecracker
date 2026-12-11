@@ -388,3 +388,30 @@ pub mod tests {
         assert_eq!(&buff2[PAYLOAD_SIZE..], &vec![0; PAYLOAD_SIZE])
     }
 }
+
+#[cfg(kani)]
+#[allow(dead_code)] // Avoid warning when using stubs.
+mod verification {
+    use super::*;
+    use crate::utils::sys;
+
+    /// The drain reads into its own buffer only, and stops at the limit or
+    /// at the first read that returns no frame.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(sys::read, sys::stubs::read)]
+    fn verify_drain_at_most() {
+        let tap = Tap {
+            // SAFETY: the descriptor is only passed to the stubbed `read`,
+            // and the `Tap` is forgotten, not closed.
+            tap_file: unsafe { File::from_raw_fd(kani::any_where(|fd| *fd >= 0)) },
+            if_name: [0; IFACE_NAME_MAX_LEN],
+        };
+        let limit: usize = kani::any_where(|l| *l <= 3);
+        let n = tap.drain_at_most(limit);
+        assert!(n <= limit);
+        kani::cover!(n == 3, "drains to the limit");
+        kani::cover!(n < limit, "stops when empty");
+        std::mem::forget(tap);
+    }
+}

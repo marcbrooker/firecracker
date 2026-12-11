@@ -107,6 +107,10 @@ fn err(msg: impl Into<String>) -> VmmError {
     VmmError::Reset(msg.into())
 }
 
+fn refetch_err(e: std::io::Error) -> VmmError {
+    err(format!("refetching from the uffd handler: {e}"))
+}
+
 fn kvm_vm(vmm: &Vmm) -> Result<&Arc<KvmVm>, VmmError> {
     vmm.vm
         .as_kvm()
@@ -222,8 +226,7 @@ unsafe fn reset_slot_hot(
                     // handler once, which also puts it back.
                     // SAFETY: page `lo + j` is within the slot, at `off`; the
                     // caller's contract.
-                    unsafe { src.refetch(pg, 1, dst.add(off)) }
-                        .map_err(|e| err(format!("refetching from the uffd handler: {e}")))?;
+                    unsafe { src.refetch(pg, 1, dst.add(off)) }.map_err(refetch_err)?;
                     stats.refetched += 1;
                     written = true;
                 } else {
@@ -299,8 +302,7 @@ unsafe fn reset_slot(
             };
             if refetch {
                 // SAFETY: as above.
-                unsafe { src.refetch(first + q, k, dst.add(q * page)) }
-                    .map_err(|e| err(format!("refetching from the uffd handler: {e}")))?;
+                unsafe { src.refetch(first + q, k, dst.add(q * page)) }.map_err(refetch_err)?;
                 stats.refetched += k as u64;
             }
             q += k;
@@ -394,16 +396,7 @@ fn reset_memory_hot(
             clears.push((slot_nr, npages, log));
         }
     }
-    // KVM flushes the VM's TLBs, stage 1 included, only when a clear
-    // write-protects at least one page. The guest's page tables are back at
-    // the mark, so translations cached from the cycle just run are stale and
-    // must go: if the guest wrote anything, the clear write-protects at least
-    // one page. (The plain reset always does.)
-    if let Some((i, p)) = any_logged
-        && clears.iter().all(|(_, _, b)| b.iter().all(|w| *w == 0))
-    {
-        clears[i].2[p / 64] |= 1 << (p % 64);
-    }
+    force_tlb_flush(&mut clears, any_logged);
     for (slot, npages, mut bits) in clears {
         if bits.iter().any(|w| *w != 0) {
             kvm_vm
@@ -412,6 +405,20 @@ fn reset_memory_hot(
         }
     }
     Ok(())
+}
+
+/// KVM flushes the VM's TLBs, stage 1 included, only when a clear
+/// write-protects at least one page. The guest's page tables are back at
+/// the mark, so translations cached from the cycle just run are stale and
+/// must go: if the guest wrote anything (`any_logged`: the entry of
+/// `clears` and the page of its first logged write), the clear
+/// write-protects at least one page. (The plain reset always does.)
+fn force_tlb_flush(clears: &mut [(u32, usize, Vec<u64>)], any_logged: Option<(usize, usize)>) {
+    if let Some((i, p)) = any_logged
+        && clears.iter().all(|(_, _, b)| b.iter().all(|w| *w == 0))
+    {
+        clears[i].2[p / 64] |= 1 << (p % 64);
+    }
 }
 
 /// Put `len` bytes of guest memory at `dst` back from `source`.
@@ -620,5 +627,193 @@ impl Vmm {
         }
         stats.machine_us = u64::try_from(t2.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(stats)
+    }
+}
+
+#[cfg(kani)]
+#[allow(dead_code)] // Avoid warning when using stubs.
+mod verification {
+    use super::pristine::verification::{any_memory, any_pristine, page_size, refetch_model, word};
+    use super::*;
+    use crate::utils::sys;
+
+    /// `refetch_err` without formatting the error, which CBMC cannot do in
+    /// reasonable time.
+    fn refetch_err_stub(_e: std::io::Error) -> VmmError {
+        VmmError::Reset(String::new())
+    }
+
+    /// `put_back` writes exactly `len` bytes, the source's.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn verify_put_back() {
+        let mut dst: [u8; 16] = kani::any();
+        let before = dst;
+        let bytes: [u8; 16] = kani::any();
+        let len: usize = kani::any_where(|l| *l <= 16);
+        let zero: bool = kani::any();
+        let source = if zero {
+            Source::Zero
+        } else {
+            Source::Bytes(&bytes[..len])
+        };
+        // SAFETY: `dst` holds `len` bytes, as does a `Bytes` source.
+        unsafe { put_back(dst.as_mut_ptr(), len, &source) };
+        for i in 0..16 {
+            let want = match (i < len, zero) {
+                (false, _) => before[i],
+                (true, true) => 0,
+                (true, false) => bytes[i],
+            };
+            assert_eq!(dst[i], want);
+        }
+        kani::cover!(len == 16 && !zero, "copies all");
+    }
+
+    /// The plain reset of one slot writes only the slot, puts back every
+    /// page whose bit is set as it was at the mark, and leaves the others.
+    #[kani::proof]
+    #[kani::stub(refetch_err, refetch_err_stub)]
+    #[kani::stub(Pristine::refetch, refetch_model)]
+    #[kani::unwind(5)]
+    #[kani::stub(crate::arch::host_page_size, page_size)]
+    #[kani::stub(sys::madvise_dontneed, sys::stubs::madvise_dontneed)]
+    #[kani::stub(sys::munmap, sys::stubs::munmap)]
+    fn verify_reset_slot() {
+        const N: usize = 2;
+        let mut src = any_pristine(N);
+        let first: usize = kani::any_where(|f| *f < N);
+        let npages: usize = kani::any_where(|n| *n >= 1 && first + *n <= N);
+        // Always `N` pages: memory of a symbolic length makes CBMC's problem
+        // far too large. The slot is the first `npages`.
+        let mut mem = any_memory(N);
+        let before = mem.clone();
+        let words: [u64; 1] = kani::any();
+        let mut stats = ResetStats::default();
+        // SAFETY: `mem` is `npages` aligned pages that nothing else uses.
+        let res = unsafe {
+            reset_slot(
+                mem.as_mut_ptr().cast(),
+                npages,
+                first,
+                &words,
+                &mut src,
+                &mut stats,
+            )
+        };
+        for q in npages..N {
+            assert_eq!(mem[q], before[q]);
+        }
+        if res.is_ok() {
+            let mut set = 0;
+            for q in 0..npages {
+                if bit(&words, q) {
+                    set += 1;
+                    assert_eq!(word(src.page(first + q).unwrap()), mem[q]);
+                } else {
+                    assert_eq!(mem[q], before[q]);
+                }
+            }
+            assert_eq!(stats.pages, set);
+        }
+        kani::cover!(res.is_ok() && stats.refetched > 0, "refetches");
+        kani::cover!(res.is_ok() && stats.pages > 1, "puts back a run");
+    }
+
+    /// The hot-set reset of one slot writes only the slot, leaves every
+    /// page whose bit is set as it was at the mark and the others alone,
+    /// shifts each page's history, and write-protects again exactly the
+    /// logged pages that are not hot.
+    #[kani::proof]
+    #[kani::stub(refetch_err, refetch_err_stub)]
+    #[kani::stub(Pristine::refetch, refetch_model)]
+    #[kani::unwind(5)]
+    #[kani::stub(crate::arch::host_page_size, page_size)]
+    #[kani::stub(sys::madvise_dontneed, sys::stubs::madvise_dontneed)]
+    #[kani::stub(sys::munmap, sys::stubs::munmap)]
+    fn verify_reset_slot_hot() {
+        const N: usize = 2;
+        let mut src = any_pristine(N);
+        let first: usize = kani::any_where(|f| *f < N);
+        let npages: usize = kani::any_where(|n| *n >= 1 && first + *n <= N);
+        // Always `N` pages: memory of a symbolic length makes CBMC's problem
+        // far too large. The slot is the first `npages`.
+        let mut mem = any_memory(N);
+        let before = mem.clone();
+        // Two words: the second lies past the slot.
+        let bits: [u64; 2] = kani::any();
+        let log_before: [u64; 2] = kani::any();
+        let mut log = log_before;
+        let hist_before: [u8; N] = kani::any();
+        let mut hist = hist_before;
+        let mut stats = ResetStats::default();
+        // SAFETY: `mem` is `npages` aligned pages that nothing else uses.
+        let res = unsafe {
+            reset_slot_hot(
+                mem.as_mut_ptr().cast(),
+                npages,
+                first,
+                &bits,
+                &mut log,
+                &mut hist[..npages],
+                &mut src,
+                &mut stats,
+            )
+        };
+        for q in npages..N {
+            assert_eq!(mem[q], before[q]);
+        }
+        if res.is_ok() {
+            assert_eq!(log[1], 0);
+            for q in 0..npages {
+                let b = 1u64 << q;
+                if bits[0] & b != 0 {
+                    assert_eq!(word(src.page(first + q).unwrap()), mem[q]);
+                    assert_eq!(hist[q] >> 1, hist_before[q] & 0x7f);
+                } else {
+                    assert_eq!(mem[q], before[q]);
+                    assert_eq!(hist[q], hist_before[q] << 1);
+                }
+                let protect = log[0] & b != 0;
+                assert_eq!(protect, log_before[0] & b != 0 && hist[q] == 0);
+            }
+            assert_eq!(log[0] >> npages, 0);
+        }
+        kani::cover!(
+            res.is_ok() && stats.compared > 0 && stats.hot > 0,
+            "keeps a hot page"
+        );
+        kani::cover!(res.is_ok() && log[0] != 0, "protects a cold page");
+        kani::cover!(res.is_ok() && stats.refetched > 0, "refetches");
+    }
+
+    /// If the guest wrote anything, some clear write-protects a page, which
+    /// flushes the TLBs; nothing else is added.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn verify_force_tlb_flush() {
+        let before: [[u64; 1]; 2] = kani::any();
+        let mut clears: Vec<(u32, usize, Vec<u64>)> =
+            before.iter().map(|b| (0, 64, b.to_vec())).collect();
+        let any_logged: Option<(usize, usize)> = if kani::any() {
+            Some((kani::any_where(|i| *i < 2), kani::any_where(|p| *p < 64)))
+        } else {
+            None
+        };
+        force_tlb_flush(&mut clears, any_logged);
+        let set = |c: &[(u32, usize, Vec<u64>)]| c.iter().any(|(_, _, b)| b[0] != 0);
+        if any_logged.is_some() {
+            assert!(set(&clears));
+        }
+        let added: u32 = clears
+            .iter()
+            .zip(&before)
+            .map(|((_, _, b), was)| {
+                assert_eq!(b[0] & was[0], was[0]);
+                (b[0] ^ was[0]).count_ones()
+            })
+            .sum();
+        assert!(added <= 1);
+        kani::cover!(added == 1, "forces a flush");
     }
 }

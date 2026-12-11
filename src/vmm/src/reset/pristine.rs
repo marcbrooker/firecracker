@@ -555,3 +555,254 @@ mod tests {
         assert_eq!(lazy.copied_pages(), 1);
     }
 }
+
+/// Kani harnesses for the pointer work here, and generators for those in
+/// `crate::reset`. Pages are [`PAGE`] bytes under Kani (stub
+/// `host_page_size` with [`page_size`]), and guest memory is a `Vec<u64>`
+/// of one word per page, so it has the alignment the real memory has.
+#[cfg(kani)]
+#[allow(dead_code)] // Avoid warning when using stubs.
+pub(crate) mod verification {
+    use std::os::fd::FromRawFd;
+
+    use super::*;
+
+    /// Bytes per page under Kani.
+    pub(crate) const PAGE: usize = 8;
+
+    /// Stub for `crate::arch::host_page_size`.
+    pub(crate) fn page_size() -> usize {
+        PAGE
+    }
+
+    /// `npages` pages of guest memory with any contents.
+    pub(crate) fn any_memory(npages: usize) -> Vec<u64> {
+        let mut mem = Vec::with_capacity(npages);
+        for _ in 0..npages {
+            mem.push(kani::any());
+        }
+        mem
+    }
+
+    /// A page's bytes as one word, to compare pages without `memcmp`
+    /// loops.
+    pub(crate) fn word(page: &[u8]) -> u64 {
+        u64::from_ne_bytes(page.try_into().unwrap())
+    }
+
+    /// Any `len` bytes, at most four pages, with room for four more pages
+    /// so that `refetch` never grows the vector: CBMC handles growing a
+    /// vector a symbolic number of times badly.
+    fn any_bytes(len: usize) -> Vec<u8> {
+        let bytes: [u8; 4 * PAGE] = kani::any();
+        let mut v = Vec::with_capacity(len + 4 * PAGE);
+        v.extend_from_slice(&bytes[..len]);
+        v
+    }
+
+    /// A read-only map of `len` bytes, as `ReadOnlyMap::new` makes with the
+    /// stubbed `mmap_read_shared`. Dropping it needs `sys::munmap` stubbed.
+    fn any_map(len: usize) -> ReadOnlyMap {
+        let mem = any_bytes(len);
+        ReadOnlyMap {
+            ptr: mem.leak().as_ptr(),
+            len,
+        }
+    }
+
+    /// Any record of a region of `npages` pages: each page copied, zero, or
+    /// from any of the bases. There are always `npages` copies, whether or
+    /// not every one is used: copies of a symbolic length make CBMC's
+    /// problem far too large.
+    pub(crate) fn any_pristine(npages: usize) -> Pristine {
+        let ncopies = npages;
+        let mut index = Vec::with_capacity(npages);
+        for _ in 0..npages {
+            let i: u32 =
+                kani::any_where(|i| *i == FROM_BASE || *i == ZERO_PAGE || (*i as usize) < ncopies);
+            index.push(i);
+        }
+        let base = match kani::any::<u8>() % 3 {
+            0 => Base::Zero,
+            1 => Base::File(any_map(npages * PAGE)),
+            _ => Base::Uffd,
+        };
+        Pristine {
+            page: PAGE,
+            copies: any_bytes(ncopies * PAGE),
+            index,
+            base,
+            zero: vec![0; PAGE],
+        }
+    }
+
+    /// `is_zero` reads exactly the words it is given.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_is_zero() {
+        let n: usize = kani::any_where(|n| *n <= 3);
+        let mem = any_memory(n);
+        // SAFETY: `mem` holds `n` aligned words.
+        let zero = unsafe { is_zero(mem.as_ptr().cast(), n * 8) };
+        assert_eq!(zero, mem.iter().all(|w| *w == 0));
+        kani::cover!(zero && n > 0, "zero");
+        kani::cover!(!zero, "not zero");
+    }
+
+    /// A run lies within the region and `max`, its bytes come from memory
+    /// the record owns, and it reads what its pages read one at a time.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(sys::munmap, sys::stubs::munmap)]
+    fn verify_run() {
+        const N: usize = 3;
+        let pristine = any_pristine(N);
+        let p: usize = kani::any_where(|p| *p < N);
+        let max: usize = kani::any_where(|m| (1..=N).contains(m));
+        let (source, k) = pristine.run(p, max);
+        assert!(k >= 1 && k <= max && p + k <= N);
+        for j in 0..k {
+            match (&source, pristine.run(p + j, 1).0) {
+                (Source::Bytes(bytes), Source::Bytes(one)) => {
+                    assert_eq!(bytes.len(), k * PAGE);
+                    assert_eq!(word(&bytes[j * PAGE..(j + 1) * PAGE]), word(one));
+                }
+                (Source::Zero, Source::Zero) | (Source::Refetch, Source::Refetch) => {}
+                _ => panic!("a run mixes sources"),
+            }
+        }
+        kani::cover!(matches!(source, Source::Bytes(_)) && k > 1, "bytes run");
+        kani::cover!(matches!(source, Source::Zero) && k > 1, "zero run");
+        kani::cover!(matches!(source, Source::Refetch) && k > 1, "refetch run");
+    }
+
+    /// Capturing a slot reads only the slot and writes only `copies`, and
+    /// records each copied page as it was.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_capture_slot() {
+        const N: usize = 3;
+        let mem = any_memory(N);
+        let wanted: [bool; N + 1] = kani::any();
+        let plugged: bool = kani::any();
+        let first: usize = kani::any_where(|f| *f <= 1);
+        let ncopies = (first..first + N).filter(|p| wanted[*p]).count();
+        let mut pristine = Pristine {
+            page: PAGE,
+            copies: vec![0; ncopies * PAGE],
+            index: vec![FROM_BASE; N + 1],
+            base: Base::Zero,
+            zero: vec![0; PAGE],
+        };
+        let mut next = 0;
+        // SAFETY: `mem` is `N` aligned pages; `copies` has room for every
+        // page wanted; `index` covers `first..first + N`.
+        unsafe {
+            pristine.capture_slot(
+                mem.as_ptr().cast(),
+                N,
+                first,
+                plugged,
+                &|p| wanted[p],
+                &mut next,
+            )
+        };
+        assert!(next <= ncopies);
+        for q in 0..N {
+            let page = pristine.page(first + q).unwrap();
+            if !plugged {
+                assert_eq!(word(page), 0);
+            } else if wanted[first + q] {
+                assert_eq!(word(page), mem[q]);
+            }
+        }
+        kani::cover!(next == 2, "copies two pages");
+    }
+
+    /// Refetching drops and reads back only its own pages, and afterwards
+    /// the record holds them as they were read back.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(sys::madvise_dontneed, sys::stubs::madvise_dontneed)]
+    fn verify_refetch() {
+        const N: usize = 2;
+        let p: usize = kani::any_where(|p| *p < N);
+        let k: usize = kani::any_where(|k| *k >= 1 && *k <= N - p);
+        // A fixed number of copies, as in `any_pristine`.
+        let ncopies = N;
+        let mut index = Vec::with_capacity(N);
+        for q in 0..N {
+            index.push(if (p..p + k).contains(&q) {
+                FROM_BASE
+            } else {
+                kani::any_where(|i| *i == ZERO_PAGE || (*i as usize) < ncopies)
+            });
+        }
+        let mut pristine = Pristine {
+            page: PAGE,
+            copies: any_bytes(ncopies * PAGE),
+            index,
+            base: Base::Uffd,
+            zero: vec![0; PAGE],
+        };
+        let mut mem = any_memory(N);
+        // SAFETY: pages `p..p + k` of `mem`, which nothing else uses.
+        let res = unsafe { pristine.refetch(p, k, mem.as_mut_ptr().add(p).cast()) };
+        if res.is_ok() {
+            // Checked on the record directly: going through `page`, which
+            // `verify_run` covers, makes CBMC's problem too large.
+            for q in p..p + k {
+                match pristine.index[q] {
+                    ZERO_PAGE => assert_eq!(mem[q], 0),
+                    c => {
+                        let c = c as usize;
+                        assert!(c >= ncopies);
+                        assert_eq!(word(&pristine.copies[c * PAGE..(c + 1) * PAGE]), mem[q]);
+                    }
+                }
+            }
+        }
+        assert!(pristine.copies.len().is_multiple_of(PAGE));
+        kani::cover!(res.is_ok() && k > 1, "refetches a run");
+    }
+
+    /// Model of `Pristine::refetch` for harnesses of its callers: it writes
+    /// only pages `p..p + k` at `dst`, which must all go back to the
+    /// handler, and either fails or reads them back as zero pages.
+    /// `verify_refetch` covers the real one.
+    pub(crate) unsafe fn refetch_model(
+        pristine: &mut Pristine,
+        p: usize,
+        k: usize,
+        dst: *mut u8,
+    ) -> std::io::Result<()> {
+        if kani::any() {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        for j in 0..k {
+            assert_eq!(pristine.index[p + j], FROM_BASE);
+            pristine.index[p + j] = ZERO_PAGE;
+        }
+        // SAFETY: the caller's contract, which this checks.
+        unsafe { std::ptr::write_bytes(dst, 0, k * pristine.page) };
+        Ok(())
+    }
+
+    /// A map is unmapped with the length it was mapped with.
+    #[kani::proof]
+    #[kani::stub(sys::mmap_read_shared, sys::stubs::mmap_read_shared)]
+    #[kani::stub(sys::munmap, sys::stubs::munmap)]
+    fn verify_read_only_map() {
+        // SAFETY: the descriptor is only passed to the stubbed calls, and
+        // the `File` is forgotten, not closed.
+        let file = unsafe { File::from_raw_fd(kani::any_where(|fd| *fd >= 0)) };
+        let len: usize = kani::any_where(|l| *l <= 16);
+        let map = ReadOnlyMap::new(&file, 0, len);
+        if let Ok(map) = &map {
+            assert_eq!(map.len, len);
+        }
+        kani::cover!(map.is_ok() && len > 0, "maps");
+        drop(map);
+        std::mem::forget(file);
+    }
+}

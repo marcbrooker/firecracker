@@ -88,7 +88,7 @@ fn dir_of(file: &File) -> io::Result<std::path::PathBuf> {
 const BOUNCE: usize = 1 << 20;
 /// Small under Kani, so the harnesses stay tractable.
 #[cfg(kani)]
-const BOUNCE: usize = 8;
+const BOUNCE: usize = 2;
 
 /// Copy `len` bytes at `offset` from `src` to the same offset of `dst`.
 fn copy_range(src: &File, dst: &File, offset: u64, len: u64) -> io::Result<()> {
@@ -149,6 +149,14 @@ fn zero_range(file: &File, offset: u64, len: u64) -> io::Result<()> {
         done += n;
     }
     Ok(())
+}
+
+/// `words` in ascending order, each once.
+fn sorted_unique(words: &[usize]) -> Vec<usize> {
+    let mut words = words.to_vec();
+    words.sort_unstable();
+    words.dedup();
+    words
 }
 
 impl Overlay {
@@ -212,9 +220,11 @@ impl Overlay {
     /// Returns how many bytes were in the overlay.
     pub fn clear(&mut self) -> u64 {
         let bytes = self.dirty_runs().iter().map(|(_, len)| len).sum();
-        for w in self.touched.drain(..) {
+        // Not `drain`, whose tail-moving drop is too large for Kani.
+        for &w in &self.touched {
             self.dirty[w] = 0;
         }
+        self.touched.clear();
         bytes
     }
 
@@ -239,23 +249,27 @@ impl Overlay {
 
     /// The dirty byte ranges of the whole drive: (offset, length).
     pub fn dirty_runs(&self) -> Vec<(u64, u64)> {
-        let mut words = self.touched.clone();
-        words.sort_unstable();
-        words.dedup();
         let mut runs: Vec<(u64, u64)> = Vec::new();
-        for w in words {
+        // The run being extended, pushed once a chunk does not continue it.
+        let mut open: Option<(u64, u64)> = None;
+        for w in sorted_unique(&self.touched) {
             let mut bits = self.dirty[w];
             while bits != 0 {
                 let bit = u64::from(bits.trailing_zeros());
                 bits &= bits - 1;
                 let start = (w as u64 * 64 + bit) * CHUNK;
                 let len = CHUNK.min(self.size - start);
-                match runs.last_mut() {
-                    Some((s, l)) if *s + *l == start => *l += len,
-                    _ => runs.push((start, len)),
-                }
+                open = match open {
+                    Some((s, l)) if s + l == start => Some((s, l + len)),
+                    Some(run) => {
+                        runs.push(run);
+                        Some((start, len))
+                    }
+                    None => Some((start, len)),
+                };
             }
         }
+        runs.extend(open);
         runs
     }
 
@@ -491,5 +505,388 @@ mod tests {
         ov.copy_dirty_to(&base).unwrap();
         ov.clear();
         assert_eq!(view(&base, &ov, 0, SIZE), got);
+    }
+}
+
+/// Kani harnesses for the overlay's chunk tracking and its file I/O, with
+/// the system calls stubbed (`crate::utils::sys::stubs`). Files are
+/// descriptors only the stubs see: a harness forgets them, as closing one
+/// is a foreign call.
+#[cfg(kani)]
+#[allow(dead_code)] // Avoid warning when using stubs.
+pub(crate) mod verification {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::devices::virtio::block::virtio::io::sync_io;
+
+    /// A file only the stubs see.
+    pub(crate) fn any_file() -> File {
+        // SAFETY: the descriptor is only passed to stubbed calls, and the
+        // harness forgets the `File`.
+        unsafe { File::from_raw_fd(kani::any_where(|fd| *fd >= 0)) }
+    }
+
+    /// An overlay of a drive of `size` bytes, at most 64 chunks, with any
+    /// chunks in it.
+    pub(crate) fn any_overlay(size: u64) -> Overlay {
+        let chunks = size.div_ceil(CHUNK);
+        assert!(chunks <= 64);
+        let mask = if chunks == 64 {
+            u64::MAX
+        } else {
+            (1 << chunks) - 1
+        };
+        let word = kani::any::<u64>() & mask;
+        // Room for a few more words, so that marking chunks never grows the
+        // vector: CBMC handles growing a vector a symbolic number of times
+        // badly (it ran out of memory, or crashed).
+        let mut touched = Vec::with_capacity(4);
+        if word != 0 {
+            touched.push(0);
+        }
+        Overlay {
+            file: any_file(),
+            size,
+            // Always one word, even for an empty drive (where `over` makes
+            // none): a vector whose length depends on `size` makes CBMC's
+            // problem far too large. Nothing reads a word past the drive.
+            dirty: vec![word],
+            touched,
+        }
+    }
+
+    /// The drive size the `copy_range` model checks copies against.
+    static SIZE: AtomicU64 = AtomicU64::new(0);
+
+    /// Model of `copy_range` for harnesses of its callers: every copy lies
+    /// within the drive; it may fail.
+    fn copy_range_within(_src: &File, _dst: &File, offset: u64, len: u64) -> io::Result<()> {
+        assert!(offset <= SIZE.load(Ordering::Relaxed));
+        assert!(len <= SIZE.load(Ordering::Relaxed) - offset);
+        if kani::any() {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(sys::stubs::any_errno()))
+        }
+    }
+
+    /// Words the harnesses that stub `sorted_unique` use: `0..WORDS`.
+    const WORDS: usize = 2;
+
+    /// Model of `sorted_unique`, whose std sort is far too large for CBMC,
+    /// for words below `WORDS`: each such word that occurs, in order.
+    fn sorted_unique_model(words: &[usize]) -> Vec<usize> {
+        assert!(words.iter().all(|w| *w < WORDS));
+        let mut out = Vec::with_capacity(WORDS);
+        for w in 0..WORDS {
+            if words.iter().any(|x| *x == w) {
+                out.push(w);
+            }
+        }
+        out
+    }
+
+    /// Model of `Overlay::copy_dirty_to` for `write_out_to`'s harness: it
+    /// copies the overlay's bytes or fails. `verify_mark_and_clear` and
+    /// `verify_copy_range` cover its parts.
+    fn copy_dirty_to_model(ov: &Overlay, _dst: &File) -> io::Result<u64> {
+        if kani::any() {
+            Ok(kani::any_where(|n| *n <= ov.size))
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }
+    }
+
+    /// Model of `sync_io::file_discard_range`: punches the hole or fails.
+    fn file_discard_range(_file: &File, range: (u64, u32)) -> io::Result<u32> {
+        if kani::any() {
+            Ok(range.1)
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        }
+    }
+
+    /// Model of `sys::open_tmpfile` for a filesystem with `O_TMPFILE`: the
+    /// named fallback opens a path, which Kani cannot run.
+    fn open_tmpfile(_dir: &std::ffi::CStr) -> sys::SysResult<std::os::fd::RawFd> {
+        if kani::any() {
+            Ok(kani::any_where(|fd| *fd >= 0))
+        } else {
+            Err(kani::any_where(|e: &i32| {
+                *e > 0 && !matches!(*e, libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)
+            }))
+        }
+    }
+
+    /// The runs of a range tile it exactly, in order, alternate between the
+    /// overlay and the backing file, and each run's chunks are all where
+    /// the run says.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(5)]
+    fn verify_runs() {
+        let size: u64 = kani::any_where(|s| *s <= 3 * CHUNK);
+        let ov = any_overlay(size);
+        let offset: u64 = kani::any_where(|o| *o <= size);
+        let len: u64 = kani::any_where(|l| *l <= size - offset);
+        let runs = ov.runs(offset, len);
+        let mut pos = offset;
+        for (i, &(start, run_len, in_overlay)) in runs.iter().enumerate() {
+            assert_eq!(start, pos);
+            assert!(run_len > 0);
+            if i > 0 {
+                assert_ne!(runs[i - 1].2, in_overlay);
+            }
+            for chunk in start / CHUNK..=(start + run_len - 1) / CHUNK {
+                assert_eq!(ov.is_dirty(chunk), in_overlay);
+            }
+            pos += run_len;
+        }
+        assert_eq!(pos, offset + len);
+        kani::cover!(runs.len() == 3, "three runs");
+        std::mem::forget(ov);
+    }
+
+    /// Marking a write sets the bit of every chunk it touches, in whichever
+    /// word, and keeps `touched` listing every nonzero word, which is what
+    /// lets `clear` forget them all.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_mark() {
+        // Three words of chunks, the last chunk short: a write may cross a
+        // word boundary.
+        let size: u64 = 129 * CHUNK + 512;
+        let mut ov = Overlay {
+            file: any_file(),
+            size,
+            dirty: vec![0; 3],
+            // Room for every word, so marking never grows the vector.
+            touched: Vec::with_capacity(8),
+        };
+        let offset: u64 = kani::any_where(|o| *o < size);
+        let len: u64 = kani::any_where(|l| *l <= CHUNK + 1 && *l <= size - offset);
+        ov.finish_write(offset, len);
+        let chunk: u64 = kani::any_where(|c| *c < size.div_ceil(CHUNK));
+        let touches = len > 0 && chunk * CHUNK < offset + len && offset < (chunk + 1) * CHUNK;
+        assert_eq!(ov.is_dirty(chunk), touches);
+        for w in 0..3 {
+            if ov.dirty[w] != 0 {
+                // Not `contains`: std's search for integers is too large for
+                // CBMC.
+                assert!(ov.touched.iter().any(|t| *t == w));
+            }
+        }
+        kani::cover!(ov.touched.len() == 2, "crosses a word");
+        std::mem::forget(ov);
+    }
+
+    /// Any bitmap of two words, the last chunk short, with up to one chunk
+    /// dirty in each word (enough for a run across the word boundary, two
+    /// runs, and the short last chunk), and `touched` listing both words
+    /// in any order, one of them twice.
+    fn any_two_words() -> Overlay {
+        let size: u64 = 65 * CHUNK + 512;
+        let mut dirty = vec![0u64; 2];
+        for word in &mut dirty {
+            if kani::any() {
+                *word |= 1 << kani::any_where(|b: &u32| *b < 64);
+            }
+        }
+        dirty[1] &= 0b11;
+        let mut touched = Vec::with_capacity(4);
+        for w in [kani::any_where(|w: &usize| *w < 2), 0, 1] {
+            touched.push(w);
+        }
+        Overlay {
+            file: any_file(),
+            size,
+            dirty,
+            touched,
+        }
+    }
+
+    /// `dirty_runs` lists exactly the dirty chunks, merged into runs, in
+    /// order and within the drive, whatever order `touched` lists words in
+    /// and however often.
+    #[kani::proof]
+    #[kani::stub(sorted_unique, sorted_unique_model)]
+    #[kani::unwind(5)]
+    fn verify_dirty_runs() {
+        let ov = any_two_words();
+        let runs = ov.dirty_runs();
+        let mut end = 0;
+        for &(start, len) in &runs {
+            assert!(start >= end && start.is_multiple_of(CHUNK));
+            assert!(len > 0 && start + len <= ov.size);
+            end = start + len;
+        }
+        let chunk: u64 = kani::any_where(|c| *c < ov.size.div_ceil(CHUNK));
+        let listed = runs
+            .iter()
+            .any(|&(start, len)| start <= chunk * CHUNK && chunk * CHUNK < start + len);
+        assert_eq!(ov.is_dirty(chunk), listed);
+        kani::cover!(runs.len() == 2, "two runs");
+        kani::cover!(
+            runs.len() == 1 && runs[0].1 == 2 * CHUNK,
+            "merges across words"
+        );
+        kani::cover!(runs.iter().any(|r| r.0 + r.1 == ov.size), "short last chunk");
+        std::mem::forget(ov);
+    }
+
+    /// Model of `Overlay::dirty_runs` for `clear`'s harness: at most one
+    /// run. `verify_dirty_runs` covers the real one.
+    fn dirty_runs_model(_ov: &Overlay) -> Vec<(u64, u64)> {
+        let mut runs = Vec::with_capacity(1);
+        if kani::any() {
+            runs.push((0, kani::any_where(|l| *l <= CHUNK)));
+        }
+        runs
+    }
+
+    /// `clear` forgets every chunk and returns the bytes `dirty_runs` lists.
+    #[kani::proof]
+    #[kani::stub(Overlay::dirty_runs, dirty_runs_model)]
+    #[kani::unwind(5)]
+    fn verify_clear() {
+        let mut ov = any_two_words();
+        let bytes = ov.clear();
+        assert!(bytes <= CHUNK);
+        assert!(ov.dirty.iter().all(|w| *w == 0));
+        assert!(ov.touched.is_empty());
+        assert_eq!(ov.dirty_chunks(), 0);
+        kani::cover!(bytes > 0, "clears");
+        std::mem::forget(ov);
+    }
+
+    /// Before a write, every chunk it covers in part is in the overlay
+    /// (copied up from within the drive); no chunk leaves the overlay.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(5)]
+    #[kani::stub(copy_range, copy_range_within)]
+    fn verify_prepare_write() {
+        let size: u64 = kani::any_where(|s| *s <= 3 * CHUNK);
+        SIZE.store(size, Ordering::Relaxed);
+        let base = any_file();
+        let mut ov = any_overlay(size);
+        let was = ov.dirty.first().copied().unwrap_or(0);
+        let offset: u64 = kani::any_where(|o| *o <= size);
+        let len: u64 = kani::any_where(|l| *l <= size - offset);
+        let res = ov.prepare_write(&base, offset, len);
+        let now = ov.dirty.first().copied().unwrap_or(0);
+        assert_eq!(now & was, was);
+        if res.is_ok() && len > 0 {
+            let end = offset + len;
+            if !offset.is_multiple_of(CHUNK) {
+                assert!(ov.is_dirty(offset / CHUNK));
+            }
+            if !end.is_multiple_of(CHUNK) && end < size {
+                assert!(ov.is_dirty((end - 1) / CHUNK));
+            }
+        }
+        kani::cover!(res.is_ok() && now != was, "copies up");
+        std::mem::forget(ov);
+        std::mem::forget(base);
+    }
+
+    /// `copy_range` terminates and handles every result the kernel gives,
+    /// through `copy_file_range` or the bounce buffer.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(sys::copy_file_range, sys::stubs::copy_file_range)]
+    #[kani::stub(sys::pread, sys::stubs::pread)]
+    #[kani::stub(sys::pwrite, sys::stubs::pwrite)]
+    fn verify_copy_range() {
+        let (src, dst) = (any_file(), any_file());
+        let offset: u64 = kani::any_where(|o| *o <= i64::MAX as u64 / 2);
+        let len: u64 = kani::any_where(|l| *l <= BOUNCE as u64 + 1);
+        let res = copy_range(&src, &dst, offset, len);
+        kani::cover!(
+            res.is_ok() && len > BOUNCE as u64,
+            "copies more than a buffer"
+        );
+        std::mem::forget(src);
+        std::mem::forget(dst);
+    }
+
+    /// `zero_range` writes within its range, a buffer at a time, where it
+    /// cannot punch a hole.
+    ///
+    /// The bound covers the worst case: at most three buffers, each written
+    /// one byte per call, plus one `EINTR`.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(sync_io::file_discard_range, file_discard_range)]
+    #[kani::stub(sys::pwrite, sys::stubs::pwrite)]
+    fn verify_zero_range() {
+        let file = any_file();
+        let offset: u64 = kani::any_where(|o| *o <= i64::MAX as u64 / 2);
+        let len: u64 = kani::any_where(|l| *l <= 2 * BOUNCE as u64 + 1);
+        let res = zero_range(&file, offset, len);
+        kani::cover!(
+            res.is_ok() && len > BOUNCE as u64,
+            "writes more than a buffer"
+        );
+        std::mem::forget(file);
+    }
+
+    /// Writing a drive out copies only within the drive, terminates
+    /// whatever `SEEK_DATA` and `SEEK_HOLE` return, and copies the
+    /// overlay's chunks over it.
+    #[kani::proof]
+    #[kani::stub(Overlay::copy_dirty_to, copy_dirty_to_model)]
+    #[kani::solver(cadical)]
+    #[kani::unwind(6)]
+    #[kani::stub(copy_range, copy_range_within)]
+    #[kani::stub(sys::ficlone, sys::stubs::ficlone)]
+    #[kani::stub(sys::ftruncate, sys::stubs::ftruncate)]
+    #[kani::stub(sys::seek_data, sys::stubs::seek_data)]
+    #[kani::stub(sys::seek_hole, sys::stubs::seek_hole)]
+    fn verify_write_out_to() {
+        let size: u64 = kani::any_where(|s| *s <= 3);
+        SIZE.store(size, Ordering::Relaxed);
+        let (base, dst) = (any_file(), any_file());
+        let overlay = if kani::any() {
+            Some(any_overlay(size))
+        } else {
+            None
+        };
+        let res = write_out_to(&base, overlay.as_ref(), size, &dst);
+        kani::cover!(res.is_ok() && size > 0, "writes out");
+        std::mem::forget(overlay);
+        std::mem::forget(base);
+        std::mem::forget(dst);
+    }
+
+    /// The descriptor `O_TMPFILE` opens becomes the overlay's file.
+    #[kani::proof]
+    #[kani::stub(sys::open_tmpfile, open_tmpfile)]
+    fn verify_tmpfile_in() {
+        let res = tmpfile_in(Path::new("/tmp"));
+        kani::cover!(res.is_ok(), "opens");
+        std::mem::forget(res);
+    }
+
+    /// `ftruncate` that succeeds. On failure `over` only drops the file,
+    /// whose `close` Kani cannot run.
+    fn ftruncate_ok(_fd: std::os::fd::RawFd, _len: u64) -> sys::SysResult<()> {
+        Ok(())
+    }
+
+    /// `over` sizes the file and the bitmap for the drive.
+    #[kani::proof]
+    #[kani::stub(sys::ftruncate, ftruncate_ok)]
+    fn verify_over() {
+        let size: u64 = kani::any_where(|s| *s <= 130 * CHUNK);
+        let res = Overlay::over(any_file(), size);
+        if let Ok(ov) = &res {
+            assert_eq!(ov.size(), size);
+            assert!(ov.dirty.len() as u64 * 64 * CHUNK >= size);
+            assert_eq!(ov.dirty_chunks(), 0);
+        }
+        kani::cover!(res.is_ok() && size > 0, "creates");
+        std::mem::forget(res);
     }
 }

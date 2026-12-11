@@ -514,3 +514,81 @@ impl AsyncFileEngine {
         }
     }
 }
+
+#[cfg(kani)]
+#[allow(dead_code)] // Avoid warning when using stubs.
+mod verification {
+    use super::*;
+
+    /// The parts of a split read, from the overlay's runs, tile the guest
+    /// buffer exactly: `push_read` hands the kernel `buf + at` for `len`
+    /// bytes, so every byte the kernel writes is within the request's
+    /// `count` bytes of guest memory.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_split_parts() {
+        // Any runs that tile the request, as `Overlay::runs` returns them
+        // (`verify_runs` proves it does): three, of any lengths. Going through
+        // `Overlay::runs`, or a symbolic number of runs, ran CBMC out of
+        // memory; fewer runs are a prefix of these.
+        let offset: u64 = kani::any_where(|o| *o <= u64::MAX / 2);
+        let lens: [u32; 3] = kani::any();
+        let mut runs = Vec::with_capacity(3);
+        let mut count = 0u32;
+        for (i, &len) in lens.iter().enumerate() {
+            kani::assume(len > 0 && len <= u32::MAX / 4);
+            runs.push((offset + u64::from(count), u64::from(len), i % 2 == 1));
+            count += len;
+        }
+        let parts = split_parts(offset, count, &runs);
+        assert_eq!(parts.len(), runs.len());
+        let mut at = 0;
+        for (part, run) in parts.iter().zip(&runs) {
+            assert_eq!(part.at, at);
+            assert!(part.len > 0 && part.len <= count - part.at);
+            assert_eq!(part.file_offset, offset + u64::from(part.at));
+            assert_eq!(part.in_overlay, run.2);
+            at += part.len;
+        }
+        assert_eq!(at, count);
+        kani::cover!(parts.len() == 3, "three parts");
+    }
+
+    /// A split request completes exactly once, on its last part, with the
+    /// bytes of all parts or the first error.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_split_complete() {
+        let n: u32 = kani::any_where(|n| (1..=3).contains(n));
+        let split = Split {
+            remaining: AtomicU32::new(n),
+            bytes: AtomicU32::new(0),
+            error: AtomicI32::new(0),
+            req: std::sync::Mutex::new(None),
+        };
+        let (mut bytes, mut first_err) = (0u32, None);
+        for i in 0..n {
+            let part: Result<u32, i32> = if kani::any() {
+                Ok(kani::any_where(|b| *b <= 1 << 20))
+            } else {
+                Err(-kani::any_where(|e: &i32| *e > 0 && *e < 4096))
+            };
+            match part {
+                Ok(b) => bytes += b,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+            let done = split.complete(part);
+            if i + 1 < n {
+                assert_eq!(done, None);
+            } else {
+                assert_eq!(
+                    done,
+                    Some(first_err.unwrap_or(i32::try_from(bytes).unwrap()))
+                );
+            }
+        }
+        kani::cover!(n == 3 && first_err.is_some(), "fails a part");
+    }
+}
