@@ -83,6 +83,12 @@ pub(crate) fn set_redist_regs(
     RedistRegEngine::set_regs_data(fd, redist_regs(), data, mpidr)
 }
 
+/// The SGIs and PPIs of the vCPU `mpidr` that are active (GICR_ISACTIVER0,
+/// bit `i` for INTID `i`), as KVM tracks them for the guest.
+pub(crate) fn active_sgi_ppi(fd: &DeviceFd, mpidr: u64) -> Result<u32, GicError> {
+    Ok(RedistRegEngine::get_reg_data(fd, &GICR_ISACTIVER0, mpidr)?.chunks[0])
+}
+
 /// Disable every SGI and PPI of the vCPU `mpidr` and clear its pending and
 /// active state; see `dist_regs::clear_dist_irqs`.
 pub(crate) fn clear_redist_irqs(fd: &DeviceFd, mpidr: u64) -> Result<(), GicError> {

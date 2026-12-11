@@ -383,7 +383,36 @@ impl KvmVcpu {
     /// has run already does not need (and its SVE length cannot change).
     /// Setting the timer counter registers moves the VM's counter offset, so
     /// the guest's clock returns to the saved value too.
-    pub fn reset_to_state(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
+    ///
+    /// With `reinit`, the vCPU is reset by KVM_ARM_VCPU_INIT first and then
+    /// given every register, as a restore does (without finalizing again).
+    /// That is the only way to deactivate an arch timer interrupt the guest
+    /// was handling when paused: the timer PPIs are mapped to hardware, and
+    /// KVM ignores a write of their active state from userspace, so clearing
+    /// it through the GIC does nothing. Left active, the guest (back before
+    /// it took the interrupt) never ends it and never gets another one.
+    pub fn reset_to_state(&mut self, state: &VcpuState, reinit: bool) -> Result<(), KvmVcpuError> {
+        if reinit {
+            self.init_vcpu()?;
+            for reg in state
+                .regs
+                .iter()
+                .filter(|reg| reg.id != KVM_REG_ARM64_SVE_VLS)
+            {
+                self.set_register(reg).map_err(KvmVcpuError::RestoreState)?;
+            }
+            self.set_mpstate(state.mp_state)
+                .map_err(KvmVcpuError::RestoreState)?;
+            // Set the steal-time area again in case the vCPU reset forgot it;
+            // a KVM that kept it refuses the second setting with EEXIST.
+            if let Some(pvtime_ipa) = state.pvtime_ipa {
+                match self.enable_pvtime(GuestAddress(pvtime_ipa)) {
+                    Err(VcpuArchError::DeviceAttribute(e)) if e.errno() == libc::EEXIST => (),
+                    other => other.map_err(KvmVcpuError::RestoreState)?,
+                }
+            }
+            return Ok(());
+        }
         for reg in state
             .regs
             .iter()

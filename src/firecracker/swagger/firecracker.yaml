@@ -2267,6 +2267,11 @@ definitions:
       dropped_frames:
         type: integer
         description: Network frames dropped from the backends.
+      reinit_vcpus:
+        type: integer
+        description:
+          vCPUs re-initialized because the guest was handling an arch timer
+          interrupt when paused.
       memory_us:
         type: integer
         description: Time spent on guest memory, in microseconds.

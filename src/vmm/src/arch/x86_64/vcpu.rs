@@ -799,8 +799,8 @@ impl KvmVcpu {
 
     /// Put a paused vCPU back to `state` in place (an in-place reset). On
     /// x86_64 restoring state does not re-initialize the vCPU, so this is
-    /// [`Self::restore_state`].
-    pub fn reset_to_state(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
+    /// [`Self::restore_state`], and `_reinit` changes nothing.
+    pub fn reset_to_state(&mut self, state: &VcpuState, _reinit: bool) -> Result<(), KvmVcpuError> {
         self.restore_state(state)
     }
 
