@@ -159,6 +159,62 @@ outside (host files, the network) must then be carried out by the host after its
 own decision, as Box's egress gateway already does for network requests, not
 merely approved for the guest to do.
 
+## Doorbell or vsock
+
+`PVM_TRANSPORT=vsock` runs the same channel over vsock (in-place reset supports
+it from `feat/vsock-reset`). The guest connects to the host on port 5000; a
+reset closes that connection, and the guest, back at the mark with the mark's
+transport reset unacknowledged, sees its socket fail, connects again and repeats
+its `Ready`. Same snapshot setup as above (both guests carry a small watchdog
+thread used for debugging), medians of 200 requests; KVM's halt polling is the
+host default (500 us) unless noted.
+
+| workload | doorbell latency | vsock latency | doorbell CPU | vsock CPU | vsock CPU, no halt polling |
+| -------- | ---------------- | ------------- | ------------ | --------- | -------------------------- |
+| `echo`   | 342 us           | 434 us        | 822 us       | 1,520 us  | 1,193 us                   |
+| `jq`     | 1,076 us         | 1,231 us      | 1,599 us     | 2,653 us  | 2,134 us                   |
+| `text`   | 1,342 us         | 1,613 us      | 1,865 us     | 3,791 us  | 2,687 us                   |
+| `loop`   | 2,888 us         | 3,501 us      | 3,473 us     | 7,302 us  | 5,057 us                   |
+
+- **Per call**: vsock adds about 27 us of latency per call (the `loop` workload
+  makes 22) and 170 us of CPU, or 72 us with halt polling off. A doorbell call
+  is one VM exit; a vsock call is a virtqueue notification, Firecracker's event
+  loop, a Unix socket each way, an interrupt and the guest's network stack.
+- **Halt polling**: while the guest waits for the host's answer it halts, and
+  KVM spins for up to 500 us before sleeping, which is most of vsock's extra
+  CPU. A doorbell guest never halts while it waits: its vCPU thread blocks in
+  the device. `FC_HALT_POLL_NS` (a prototype knob, `KVM_CAP_HALT_POLL`) sets it
+  per VM.
+- **Per reset**: vsock's reset takes 656-716 us against 453-481 us, of which
+  170-185 us is the guest acknowledging the transport reset and connecting
+  again. That part could be skipped by not closing a connection made before the
+  mark, which in-place reset does not do.
+
+64 VMs at once, as above:
+
+| workload | transport           | requests/s | latency (p99)    | CPU per request | memory per VM |
+| -------- | ------------------- | ---------- | ---------------- | --------------- | ------------- |
+| `echo`   | doorbell            | 46,571     | 539 (1,612) us   | 1,197 us        | 1.9 MiB       |
+| `echo`   | vsock               | 27,395     | 857 (2,153) us   | 1,927 us        | 2.9 MiB       |
+| `echo`   | vsock, no halt poll | 25,412     | 863 (2,236) us   | 1,879 us        | 2.9 MiB       |
+| `jq`     | doorbell            | 22,516     | 1,503 (3,351) us | 2,240 us        | 2.1 MiB       |
+| `jq`     | vsock               | 16,653     | 2,008 (4,891) us | 3,135 us        | 3.1 MiB       |
+
+At $2.32 an hour that is $0.014 per million `echo` requests with the doorbell
+and $0.024 with vsock ($0.029 and $0.039 for `jq`). Vsock costs 40-70% more and
+is still about a millionth of a model call per request: the answer to the
+viability question does not change. The doorbell is the cheaper design, and
+worth turning into a real device if this goes further.
+
+Running VMs reset at random points (a vsock guest is paused wherever it is,
+where a doorbell guest is always paused inside the device) found a reset bug,
+now fixed on `fix/reset-timer-active`: a vCPU paused while its guest handled a
+timer interrupt kept that interrupt active, because KVM ignores userspace writes
+of a hardware-mapped interrupt's active state, and the guest never got another
+timer interrupt. About 1 in 10,000 resets hit it, 1-3 stalled VMs per 19,200
+resets. The fix re-initializes such a vCPU; 10 runs of 19,200 vsock resets then
+re-initialized 36 vCPUs and none stalled.
+
 ## Limits of the prototype
 
 - The doorbell is a stand-in for a real transport: a fixed address, no device
