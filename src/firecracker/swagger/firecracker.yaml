@@ -1040,7 +1040,7 @@ paths:
         Records the vCPU, interrupt controller and device state, a copy of
         guest memory, and starts a copy-on-write overlay on every writable
         drive, replacing any earlier mark. The microVM must be paused.
-        aarch64 only; only MMIO virtio-block (Sync engine), virtio-net and
+        aarch64 only; only MMIO virtio-block (raw, Sync or Async engine), virtio-net and
         virtio-vsock devices are supported.
       operationId: markResetPoint
       parameters:

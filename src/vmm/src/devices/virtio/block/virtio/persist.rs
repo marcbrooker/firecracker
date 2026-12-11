@@ -88,18 +88,21 @@ impl VirtioBlock {
     }
 
     /// Why this drive cannot be reset in place (`crate::reset`), if it cannot:
-    /// only an activated drive with the Sync engine and a single queue on the
-    /// VMM thread can.
+    /// only an activated raw drive (Sync or Async engine) with a single queue
+    /// on the VMM thread can.
     pub fn check_resettable(&self) -> Result<(), String> {
         let id = &self.config.drive_id;
         match &self.state {
             BlockRuntimeState::Inline(worker)
-                if matches!(worker.resources.disk.file_engine, FileEngine::Sync(_)) =>
+                if matches!(
+                    worker.resources.disk.file_engine,
+                    FileEngine::Sync(_) | FileEngine::Async(_)
+                ) =>
             {
                 Ok(())
             }
             BlockRuntimeState::Inline(_) => Err(format!(
-                "drive {id}: only the Sync IO engine can be reset in place"
+                "drive {id}: only the Sync and Async IO engines can be reset in place"
             )),
             _ => Err(format!(
                 "drive {id}: only an activated drive without worker threads can be reset in place"
@@ -126,6 +129,26 @@ impl VirtioBlock {
         disk.file_engine
             .start_overlay(size)
             .map_err(|e| format!("drive {id}: {e}"))
+    }
+
+    /// First step of an in-place reset, before guest memory is put back:
+    /// wait for the drive's I/O in flight (Async engine) and drop its
+    /// results, so nothing completes into the memory or the queue the reset
+    /// restores. The guest memory reads wrote is marked dirty, so it is put
+    /// back with the rest.
+    pub fn drain_for_reset(&mut self) -> Result<(), String> {
+        let id = self.config.drive_id.clone();
+        let Some(worker) = self.inline_worker() else {
+            return Ok(());
+        };
+        worker
+            .resources
+            .disk
+            .file_engine
+            .drain_for_reset(&worker.active_state.mem)
+            .map_err(|e| format!("drive {id}: draining I/O: {e}"))?;
+        worker.resources.is_io_engine_throttled = false;
+        Ok(())
     }
 
     /// Drop every write since the mark: the drive reads as the backing file

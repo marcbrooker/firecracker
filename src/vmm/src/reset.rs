@@ -26,7 +26,7 @@
 //! number of times from one mark.
 //!
 //! Limits: aarch64 only; dirty page tracking must be on; MMIO virtio-block
-//! (Sync engine, one queue, no worker threads), virtio-net and vsock only; the
+//! (raw, Sync or Async engine, one queue, no worker threads), virtio-net and vsock only; the
 //! serial, RTC and GPIO devices keep their state, and so does VMGenID, so
 //! the guest is not told it went back. After a reset the dirty tracking is
 //! as it was at the mark, so a diff snapshot taken later is relative to the
@@ -488,9 +488,14 @@ impl Vmm {
             .ok_or_else(|| err("no reset point is marked"))?;
         let kvm_vm = kvm_vm(self)?.clone();
         let mut stats = ResetStats::default();
+        // Drive I/O still in flight (Async engine) would complete into the
+        // memory and queues being put back: wait for it and drop it first.
+        let t0 = Instant::now();
+        self.device_manager
+            .for_each_drive(|_, block| block.drain_for_reset())
+            .map_err(err)?;
         // Memory. Device writes to queue rings are reported to the dirty
         // bitmap only when committed.
-        let t0 = Instant::now();
         self.device_manager.commit_dirty();
         if let Some(hot) = &rp.hot {
             let mut hot = hot.lock().expect("Poisoned lock");

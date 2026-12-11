@@ -230,7 +230,7 @@ impl FileEngine {
     pub fn start_overlay(&mut self, size: u64) -> Result<(), BlockIoError> {
         match self {
             FileEngine::Sync(engine) => engine.start_overlay(size).map_err(BlockIoError::Sync),
-            FileEngine::Async(_) => Err(BlockIoError::Async(AsyncIoError::NotImplemented)),
+            FileEngine::Async(engine) => engine.start_overlay(size).map_err(BlockIoError::Async),
             FileEngine::Vmdk(_) => Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation)),
         }
     }
@@ -239,7 +239,8 @@ impl FileEngine {
     pub fn reset_overlay(&mut self) -> Option<u64> {
         match self {
             FileEngine::Sync(engine) => engine.reset_overlay(),
-            _ => None,
+            FileEngine::Async(engine) => engine.reset_overlay(),
+            FileEngine::Vmdk(_) => None,
         }
     }
 
@@ -247,7 +248,17 @@ impl FileEngine {
     pub fn overlay(&self) -> Option<&overlay::Overlay> {
         match self {
             FileEngine::Sync(engine) => engine.overlay(),
-            _ => None,
+            FileEngine::Async(engine) => engine.overlay(),
+            FileEngine::Vmdk(_) => None,
+        }
+    }
+
+    /// Before an in-place reset: wait for operations in flight and drop
+    /// their results, marking the guest memory reads wrote as dirty.
+    pub fn drain_for_reset(&mut self, mem: &GuestMemoryMmap) -> Result<(), BlockIoError> {
+        match self {
+            FileEngine::Async(engine) => engine.drain_for_reset(mem).map_err(BlockIoError::Async),
+            FileEngine::Sync(_) | FileEngine::Vmdk(_) => Ok(()),
         }
     }
 
@@ -562,6 +573,59 @@ pub mod tests {
         assert_async_execution(&mem, &mut engine, 0);
 
         engine.drain(true).unwrap();
+        engine.drain_and_flush(true).unwrap();
+    }
+
+    #[test]
+    fn test_async_overlay() {
+        use std::os::unix::fs::FileExt;
+        const LEN: usize = MEM_LEN;
+        let len32 = u32::try_from(LEN).unwrap();
+        let tmp = TempFile::new().unwrap();
+        tmp.as_file().write_all_at(&[0x11; LEN], 0).unwrap();
+        let file = tmp.as_file().try_clone().unwrap();
+        let mut engine = FileEngine::from_file(file, FileEngineType::Async).unwrap();
+        engine.start_overlay(u64::from(len32)).unwrap();
+        let mem = create_mem();
+        let addr = GuestAddress(0);
+
+        // A sector in the middle of the second chunk goes to the overlay.
+        mem.write(&[0x22; 512], addr).unwrap();
+        assert_queued!(engine.write(4096 + 512, &mem, addr, 512, PendingRequest::default()));
+        assert_async_execution(&mem, &mut engine, 512);
+        assert_eq!(engine.overlay().unwrap().dirty_chunks(), 1);
+
+        // A read of both chunks is split in two and completes once.
+        let mem = create_mem();
+        assert_queued!(engine.read(0, &mem, addr, len32, PendingRequest::default()));
+        assert_async_execution(&mem, &mut engine, len32);
+        if let FileEngine::Async(e) = &mut engine {
+            assert!(e.pop(&mem).unwrap().is_none());
+        }
+        let mut buf = vec![0u8; LEN];
+        mem.read_slice(&mut buf, addr).unwrap();
+        let mut expect = vec![0x11u8; LEN];
+        expect[4096 + 512..4096 + 1024].fill(0x22);
+        assert_eq!(buf, expect);
+        check_dirty_mem(&mem, addr, len32);
+
+        // The backing file is untouched; a reset drops the write.
+        let mut raw = vec![0u8; LEN];
+        tmp.as_file().read_exact_at(&mut raw, 0).unwrap();
+        assert_eq!(raw, vec![0x11; LEN]);
+        assert_eq!(engine.reset_overlay(), Some(4096));
+
+        // A read in flight at a reset is waited for and dropped, and the
+        // memory it wrote is marked dirty.
+        let mem = create_mem();
+        assert_queued!(engine.read(0, &mem, addr, len32, PendingRequest::default()));
+        engine.drain_for_reset(&mem).unwrap();
+        if let FileEngine::Async(e) = &mut engine {
+            assert!(e.pop(&mem).unwrap().is_none());
+        }
+        mem.read_slice(&mut buf, addr).unwrap();
+        assert_eq!(buf, vec![0x11; LEN]);
+        check_dirty_mem(&mem, addr, len32);
         engine.drain_and_flush(true).unwrap();
     }
 

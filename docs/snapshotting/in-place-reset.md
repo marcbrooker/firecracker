@@ -160,6 +160,15 @@ it grows to the most the guest wrote in one cycle and stays there.
 - A new mark first writes the overlay's chunks into the backing file, which then
   holds the drive as it is now.
 - The bitmap costs 32 KiB per GiB of drive.
+- Both the Sync and the Async (io_uring) engines are supported. With Async:
+  - the overlay is registered with the ring beside the backing file, and a read
+    that spans both is submitted as one operation per run and completes once;
+  - a partial-chunk copy-up is done synchronously before the write is submitted,
+    and the chunks count as the overlay's from submission, so a read submitted
+    after the write reads the overlay;
+  - a reset first waits for every operation in flight and drops it (those
+    requests belong to the discarded timeline), marking the guest memory reads
+    wrote as dirty, so it is put back with the rest.
 
 ### Snapshots of a marked microVM
 
@@ -186,8 +195,9 @@ virtio-block drive on the MMIO transport.
 ## Limits
 
 - aarch64 only.
-- Only MMIO virtio-block (Sync engine, one queue, no worker threads), virtio-net
-  and virtio-vsock devices. The mark is refused with any other device.
+- Only MMIO virtio-block (raw images, Sync or Async engine, one queue, no worker
+  threads), virtio-net and virtio-vsock devices. The mark is refused with any
+  other device.
 - The serial console, RTC and GPIO keep their state across a reset.
 - VMGenID is not changed, so the guest is not told it went back. Every reset
   starts the guest from the same RNG state, as restoring one snapshot many times
