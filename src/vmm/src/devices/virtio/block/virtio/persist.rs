@@ -9,7 +9,6 @@ use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use vmm_sys_util::eventfd::EventFd;
 
-use super::device::WriteLog;
 use super::device::{BlockResources, BlockRuntimeState, DiskProperties};
 use super::io::{DiskImageFormat, FileEngine};
 use super::worker::WorkerHandle;
@@ -113,27 +112,42 @@ impl VirtioBlock {
         !self.config.is_read_only
     }
 
-    /// The open host file backing this drive (inline data path only).
-    pub fn backing_file(&mut self) -> Option<&std::fs::File> {
+    /// Freeze the backing file at the drive's current contents and send
+    /// writes to an overlay from now on (`io::overlay`), for an in-place
+    /// reset point. Marking again first writes the overlay's writes into the
+    /// backing file.
+    pub fn start_overlay(&mut self) -> Result<(), String> {
+        let id = self.config.drive_id.clone();
+        let worker = self
+            .inline_worker()
+            .ok_or_else(|| format!("drive {id} is not active"))?;
+        let disk = &mut worker.resources.disk;
+        let size = disk.nsectors << super::SECTOR_SHIFT;
+        disk.file_engine
+            .start_overlay(size)
+            .map_err(|e| format!("drive {id}: {e}"))
+    }
+
+    /// Drop every write since the mark: the drive reads as the backing file
+    /// again. Returns the bytes dropped.
+    pub fn reset_overlay(&mut self) -> Result<u64, String> {
+        let id = self.config.drive_id.clone();
         self.inline_worker()
-            .map(|worker| worker.resources.disk.file_engine.file())
+            .and_then(|worker| worker.resources.disk.file_engine.reset_overlay())
+            .ok_or_else(|| format!("drive {id} was not marked"))
     }
 
-    /// Start (or restart) logging the ranges the guest writes.
-    pub fn start_write_log(&mut self) {
-        if let Some(worker) = self.inline_worker() {
-            worker.resources.written_since_mark = Some(WriteLog::default());
-        }
-    }
-
-    /// The ranges written since `start_write_log`, logging anew from now.
-    pub fn take_write_log(&mut self) -> Option<WriteLog> {
-        self.inline_worker().and_then(|worker| {
-            worker
+    /// Bytes written since the mark, if the drive has an overlay.
+    pub fn overlay_bytes(&self) -> Option<u64> {
+        match &self.state {
+            BlockRuntimeState::Inline(worker) => worker
                 .resources
-                .written_since_mark
-                .replace(WriteLog::default())
-        })
+                .disk
+                .file_engine
+                .overlay()
+                .map(|o| o.dirty_runs().iter().map(|(_, len)| len).sum()),
+            _ => None,
+        }
     }
 
     /// Put this live drive back to `state` in place, for an in-place reset
@@ -259,7 +273,6 @@ impl Persist<'_> for VirtioBlock {
                     state.disk_image_format,
                 )?,
                 is_io_engine_throttled: false,
-                written_since_mark: None,
             });
         }
 
@@ -306,7 +319,8 @@ mod tests {
     use crate::devices::virtio::device::VirtioDevice;
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
     use crate::vmm_config::enclave::DmbSizeMib;
-    use crate::vstate::memory::GuestAddress;
+    use crate::vstate::memory::{Bytes, GuestAddress};
+    use std::os::unix::fs::FileExt;
 
     #[test]
     fn test_cache_semantic_ser() {
@@ -461,19 +475,33 @@ mod tests {
         assert!(block.is_writable());
         let state = block.save();
 
-        // Move the queue and features on, log some writes, then reset.
-        block.start_write_log();
+        // Not marked: nothing to reset.
+        block.reset_overlay().unwrap_err();
+        block.start_overlay().unwrap();
+
+        // Move the queue and features on, write a sector, then reset.
+        let addr = GuestAddress(0x2000);
+        mem.write_slice(&[0xab; 512], addr).unwrap();
         {
             let worker = block.inline_worker().unwrap();
             worker.resources.queue.next_avail += std::num::Wrapping(3);
             worker.resources.queue.next_used += std::num::Wrapping(2);
-            worker
-                .resources
-                .written_since_mark
-                .as_mut()
-                .unwrap()
-                .record(0, 512);
+            let FileEngine::Sync(engine) = &mut worker.resources.disk.file_engine else {
+                panic!("sync engine");
+            };
+            engine.write(512, &mem, addr, 512).unwrap();
+            engine.read(0, &mem, GuestAddress(0x3000), 1024).unwrap();
         }
+        let mut seen = [0u8; 1024];
+        mem.read_slice(&mut seen, GuestAddress(0x3000)).unwrap();
+        assert_eq!(seen[..512], [0; 512]);
+        assert_eq!(seen[512..], [0xab; 512]);
+        // The backing file was not written; the overlay holds a whole chunk.
+        let mut raw = vec![0u8; 0x1000];
+        disk.as_file().read_exact_at(&mut raw, 0).unwrap();
+        assert!(raw.iter().all(|b| *b == 0));
+        assert_eq!(block.overlay_bytes(), Some(4096));
+
         block.set_acked_features(0);
         block.reset_to_state(&state, &mem).unwrap();
         assert_eq!(block.acked_features(), state.virtio_state.acked_features);
@@ -481,37 +509,22 @@ mod tests {
             block.resources()[0].queue.save(),
             state.virtio_state.queues[0]
         );
-        let log = block.take_write_log().unwrap();
-        assert_eq!(log.ranges, vec![(0, 512)]);
-        assert!(block.take_write_log().unwrap().ranges.is_empty());
+        assert_eq!(block.reset_overlay().unwrap(), 4096);
+        assert_eq!(block.overlay_bytes(), Some(0));
+        {
+            let worker = block.inline_worker().unwrap();
+            let FileEngine::Sync(engine) = &mut worker.resources.disk.file_engine else {
+                panic!("sync engine");
+            };
+            engine.read(0, &mem, GuestAddress(0x3000), 1024).unwrap();
+        }
+        mem.read_slice(&mut seen, GuestAddress(0x3000)).unwrap();
+        assert_eq!(seen, [0; 1024]);
 
         // A state for another drive is refused.
         let mut other = state.clone();
         other.disk_path = "/elsewhere".to_string();
         block.reset_to_state(&other, &mem).unwrap_err();
-    }
-
-    #[test]
-    fn test_write_log_bounded() {
-        let mut log = WriteLog::default();
-        // Sequential and overlapping writes merge.
-        log.record(0, 4096);
-        log.record(4096, 4096);
-        log.record(2048, 1024);
-        log.record(0, 0);
-        assert_eq!(log.ranges, vec![(0, 8192)]);
-        // Scattered writes grow the log up to the cap, then the whole file
-        // is reset and the log stays empty.
-        for i in 1..WriteLog::MAX_RANGES as u64 {
-            log.record(i * 65536, 512);
-        }
-        assert_eq!(log.ranges.len(), WriteLog::MAX_RANGES);
-        assert!(!log.whole);
-        log.record(u64::MAX - 10, 512);
-        assert!(log.whole);
-        assert!(log.ranges.is_empty());
-        log.record(0, 512);
-        assert!(log.ranges.is_empty());
     }
 
     #[test]

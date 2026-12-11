@@ -3,6 +3,7 @@
 
 pub mod async_io;
 pub mod format;
+pub mod overlay;
 pub mod sync_io;
 
 use std::fmt::Debug;
@@ -221,6 +222,32 @@ impl FileEngine {
                 req,
                 error: BlockIoError::Vmdk(VmdkIoError::WriteNotSupported),
             }),
+        }
+    }
+
+    /// Start (or restart, see [`SyncFileEngine::start_overlay`]) an
+    /// in-place reset overlay over this drive of `size` bytes.
+    pub fn start_overlay(&mut self, size: u64) -> Result<(), BlockIoError> {
+        match self {
+            FileEngine::Sync(engine) => engine.start_overlay(size).map_err(BlockIoError::Sync),
+            FileEngine::Async(_) => Err(BlockIoError::Async(AsyncIoError::NotImplemented)),
+            FileEngine::Vmdk(_) => Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation)),
+        }
+    }
+
+    /// Drop the overlay's writes; `None` if there is no overlay.
+    pub fn reset_overlay(&mut self) -> Option<u64> {
+        match self {
+            FileEngine::Sync(engine) => engine.reset_overlay(),
+            _ => None,
+        }
+    }
+
+    /// The in-place reset overlay, if there is one.
+    pub fn overlay(&self) -> Option<&overlay::Overlay> {
+        match self {
+            FileEngine::Sync(engine) => engine.overlay(),
+            _ => None,
         }
     }
 

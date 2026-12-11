@@ -16,9 +16,8 @@ Both requests need the microVM to be paused, except a reset with
 
 - `PUT /snapshot/reset-mark` records the reset point: the vCPU, interrupt
   controller and device state, guest memory (see
-  [what the mark copies](#what-the-mark-copies)), and a reflink copy of each
-  writable drive (made in the drive's directory, so its filesystem must support
-  reflinks, as XFS and btrfs do). A later mark replaces it.
+  [what the mark copies](#what-the-mark-copies)), and starts an overlay on each
+  writable drive (see [drives](#drives)). A later mark replaces it.
 - `PUT /snapshot/reset` puts the microVM back to the reset point. It stays
   paused. The response reports how many guest pages were copied back and how
   long each part took. With `{"resume_vm": true}` the microVM may be running:
@@ -50,9 +49,8 @@ curl --unix-socket /tmp/firecracker.socket -X PUT \
 - Copies back the guest pages written since the mark, found from KVM's dirty log
   and Firecracker's own dirty bits. Dirty page tracking must be on
   (`track_dirty_pages` at boot, or on snapshot load).
-- Copies back the drive ranges written since the mark from the reflink copy.
-  Past 65,536 written ranges, or after a discard, the whole file is reflinked
-  back instead.
+- Drops every write to the drives since the mark: each drive reads as its
+  backing file again (see [drives](#drives)). No drive data is copied.
 - Puts each virtio device's queues, negotiated features and MMIO transport
   registers back. Frames waiting on a network device's tap are dropped (at most
   4,096 per reset).
@@ -139,6 +137,29 @@ the last 8 resets then stay writable, so the guest takes no write-protect fault
 on them; each reset compares them with their marked contents and copies back
 those that changed. This helps when the guest writes much the same pages every
 time, and costs extra copying when the pages it writes keep moving.
+
+## Drives
+
+From the mark on, a writable drive's backing file holds the drive as it was at
+the mark and is not written. Every write goes to an overlay: a sparse unnamed
+file in the backing file's directory, written at the same offsets. A bitmap in
+Firecracker's memory says, for each 4 KiB chunk, whether the overlay holds it; a
+read takes each chunk from the overlay or the backing file. A reset clears the
+bitmap. The overlay's blocks stay allocated and are reused by later writes, so
+it grows to the most the guest wrote in one cycle and stays there.
+
+- Any filesystem works: the overlay needs a regular file, not reflinks. Where
+  the filesystem has no `O_TMPFILE`, it is a named file unlinked at once.
+- A write that covers only part of a chunk not yet in the overlay first copies
+  that chunk from the backing file. Linux guests write in 4 KiB blocks, so this
+  is rare.
+- A discard punches a hole in the overlay (or writes zeros where holes cannot be
+  punched); the backing file is untouched.
+- A flush syncs the overlay. If Firecracker stops while marked, the backing file
+  holds the drive as it was at the mark, and the writes since are lost.
+- A new mark first writes the overlay's chunks into the backing file, which then
+  holds the drive as it is now.
+- The bitmap costs 32 KiB per GiB of drive.
 
 ## Limits
 

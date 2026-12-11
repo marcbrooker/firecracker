@@ -6,14 +6,15 @@
 //!
 //! `mark` (VM paused) records the full machine state the way a snapshot
 //! would (vCPUs, GIC, devices), keeps a copy of the guest pages it cannot
-//! get back from the snapshot file or as zeros (see `pristine`), and reflinks
-//! every writable drive. `reset` (VM paused) then:
+//! get back from the snapshot file or as zeros (see `pristine`), and from
+//! then on sends every writable drive's writes to an overlay, leaving its
+//! backing file as it was at the mark (see `io::overlay` in virtio-block).
+//! `reset` (VM paused) then:
 //!
 //! - copies back only the pages written since the mark, found from KVM's
 //!   dirty log plus Firecracker's own dirty bits;
-//! - copies back the drive ranges written since the mark from a reflink
-//!   copy taken at the mark (or reflinks the whole file back when the
-//!   drive changed in a way the write log does not cover);
+//! - drops each drive's overlay, so the drive reads as its backing file
+//!   again (clearing a bitmap: no data is copied);
 //! - puts every virtio device's queues, features and transport registers
 //!   back, drops RX buffers taken from the guest and frames waiting in the
 //!   network backends, and closes every vsock connection;
@@ -31,9 +32,6 @@
 //! as it was at the mark, so a diff snapshot taken later is relative to the
 //! snapshot the VM ran from at the mark. See `docs/snapshotting/in-place-reset.md`.
 
-use std::collections::HashMap;
-use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -54,9 +52,6 @@ use crate::{DirtyBitmap, VmState, Vmm, VmmError};
 mod pristine;
 use pristine::{Pristine, Source, UffdMode};
 
-/// `FICLONE` from linux/fs.h: `_IOW(0x94, 9, int)`.
-const FICLONE: libc::c_ulong = 0x4004_9409;
-
 /// What `mark` recorded.
 #[derive(Debug)]
 pub struct ResetPoint {
@@ -68,8 +63,8 @@ pub struct ResetPoint {
     /// Pages dirty (against the node the VM runs from) at the mark. Pending
     /// for the next diff snapshot again after every reset (`dirty_base`).
     base_dirty: DirtyBitmap,
-    /// Writable drives: id and an unnamed reflink copy taken at the mark.
-    disks: Vec<(String, File)>,
+    /// Writable drives, by id: each has an overlay since the mark.
+    disks: Vec<String>,
     /// With `hot_pages`: per region, one byte per page, bit `i` set if the
     /// page was written in the `i`-th last cycle. A page with any bit set is
     /// hot: it is left writable (no write-protect fault) and compared with
@@ -90,7 +85,8 @@ pub struct ResetStats {
     pub reinit_vcpus: u64,
     /// Time spent on guest memory, microseconds.
     pub memory_us: u64,
-    /// Bytes of drive data copied back (whole-file reflinks not counted).
+    /// Bytes of drive data written since the mark and dropped (whole
+    /// 4 KiB chunks).
     pub disk_bytes: u64,
     /// Time spent on drives, microseconds.
     pub disks_us: u64,
@@ -115,15 +111,6 @@ fn kvm_vm(vmm: &Vmm) -> Result<&Arc<KvmVm>, VmmError> {
     vmm.vm
         .as_kvm()
         .ok_or_else(|| VmmError::NotSupportedOnVmType(vmm.vm.type_name()))
-}
-
-fn ficlone(dst: &File, src: &File) -> std::io::Result<()> {
-    // SAFETY: both fds are valid open files; the result is checked.
-    let ret = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
-    if ret < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Take every page written since the mark that a snapshot already took
@@ -388,41 +375,6 @@ fn write_bitmap(path: &Path, bitmap: &DirtyBitmap) -> std::io::Result<()> {
     std::fs::write(path, out)
 }
 
-/// Copy `len` bytes at `offset` from `src` to `dst`.
-fn copy_range(src: &File, dst: &File, offset: u64, len: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let mut buf = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(1 << 20)];
-    let (mut done, total) = (0u64, len);
-    while done < total {
-        let n = usize::try_from((total - done).min(buf.len() as u64)).unwrap();
-        src.read_exact_at(&mut buf[..n], offset + done)?;
-        dst.write_all_at(&buf[..n], offset + done)?;
-        done += n as u64;
-    }
-    Ok(())
-}
-
-/// An unnamed file in `dir` holding a reflink copy of `src`.
-fn clone_aside(dir: &Path, src: &File) -> std::io::Result<File> {
-    let cdir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: `cdir` is a valid C string; the result is checked.
-    let fd = unsafe {
-        libc::open(
-            cdir.as_ptr(),
-            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just opened and nothing else owns it.
-    let file = unsafe { File::from_raw_fd(fd) };
-    ficlone(&file, src)?;
-    Ok(file)
-}
-
 impl Vmm {
     /// Mark the current, paused state as the in-place reset point,
     /// replacing any earlier one.
@@ -445,21 +397,13 @@ impl Vmm {
             .map(Arc::new)
             .collect();
 
+        // From here each writable drive's backing file stays as it is now,
+        // and writes go to an overlay (`io::overlay`).
         let mut disks = Vec::new();
         self.device_manager
             .for_each_writable_drive(|id, block| {
-                let file = block
-                    .backing_file()
-                    .ok_or_else(|| format!("drive {id} is not active"))?;
-                // The copy must be on the drive's filesystem; the configured
-                // path may be relative, so ask the kernel where the file is.
-                let real = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                    .map_err(|e| format!("drive {id}: {e}"))?;
-                let dir = real.parent().unwrap_or_else(|| Path::new("/"));
-                let copy =
-                    clone_aside(dir, file).map_err(|e| format!("drive {id}: reflink: {e}"))?;
-                disks.push((id.to_string(), copy));
-                block.start_write_log();
+                block.start_overlay()?;
+                disks.push(id.to_string());
                 Ok(())
             })
             .map_err(err)?;
@@ -559,30 +503,13 @@ impl Vmm {
 
         // Drives.
         let t1 = Instant::now();
-        let copies: HashMap<&str, &File> =
-            rp.disks.iter().map(|(id, f)| (id.as_str(), f)).collect();
         let mut disk_bytes = 0u64;
         self.device_manager
             .for_each_writable_drive(|id, block| {
-                let copy = copies
-                    .get(id)
-                    .ok_or_else(|| format!("drive {id} was not marked"))?;
-                let log = block.take_write_log();
-                let file = block
-                    .backing_file()
-                    .ok_or_else(|| format!("drive {id} is not active"))?;
-                match log {
-                    Some(log) if !log.whole => {
-                        for (offset, len) in log.ranges {
-                            copy_range(copy, file, offset, len)
-                                .map_err(|e| format!("drive {id}: copy back: {e}"))?;
-                            disk_bytes += len;
-                        }
-                    }
-                    _ => {
-                        ficlone(file, copy).map_err(|e| format!("drive {id}: reflink back: {e}"))?
-                    }
+                if !rp.disks.iter().any(|d| d == id) {
+                    return Err(format!("drive {id} was not marked"));
                 }
+                disk_bytes += block.reset_overlay()?;
                 Ok(())
             })
             .map_err(err)?;

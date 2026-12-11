@@ -11,6 +11,7 @@ use vm_memory::{
     WriteVolatile,
 };
 
+use super::overlay::Overlay;
 use crate::vstate::memory::{Bitmap, GuestAddress, GuestMemoryMmap};
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -25,11 +26,51 @@ pub enum SyncIoError {
     SyncAll(std::io::Error),
     /// Transfer: {0}
     Transfer(GuestMemoryError),
+    /// In-place reset overlay: {0}
+    Overlay(std::io::Error),
 }
 
 #[derive(Debug)]
 pub struct SyncFileEngine {
     file: File,
+    /// While an in-place reset point is marked, the writes since the mark
+    /// (see [`Overlay`]); the backing file is then not written.
+    overlay: Option<Overlay>,
+}
+
+/// Read from `file`'s current offset until `dst` is full. Returns the
+/// bytes read, and the error that stopped it, if one did.
+fn fill(
+    file: &mut File,
+    mut dst: VolatileSlice<'_, ()>,
+) -> (usize, Result<(), VolatileMemoryError>) {
+    let mut filled = 0;
+    loop {
+        if dst.is_empty() {
+            return (filled, Ok(()));
+        }
+        // `dst` carries no bitmap, so vm-memory marks nothing; the caller
+        // marks what was read.
+        #[expect(clippy::disallowed_methods)]
+        match file.read_volatile(&mut dst) {
+            Ok(0) => {
+                return (
+                    filled,
+                    Err(VolatileMemoryError::IOError(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ))),
+                );
+            }
+            Ok(read) => {
+                filled += read;
+                // `read` cannot exceed the slice's length.
+                dst = dst.offset(read).unwrap();
+            }
+            Err(VolatileMemoryError::IOError(err)) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return (filled, Err(err)),
+        }
+    }
 }
 
 // SAFETY: `File` is send and ultimately a POD.
@@ -83,16 +124,48 @@ pub(super) fn file_discard_range(file: &File, range: (u64, u32)) -> Result<u32, 
 
 impl SyncFileEngine {
     pub fn from_file(file: File) -> SyncFileEngine {
-        SyncFileEngine { file }
+        SyncFileEngine {
+            file,
+            overlay: None,
+        }
     }
 
     pub fn file(&self) -> &File {
         &self.file
     }
 
-    /// Update the backing file of the engine
+    /// Update the backing file of the engine. An overlay over the old file
+    /// is dropped with its writes: they belong to a different drive.
     pub fn update_file(&mut self, file: File) {
-        self.file = file
+        self.file = file;
+        self.overlay = None;
+    }
+
+    /// The overlay, while a reset point is marked.
+    pub fn overlay(&self) -> Option<&Overlay> {
+        self.overlay.as_ref()
+    }
+
+    /// Start sending writes to an overlay over the drive's current
+    /// contents (`size` bytes). An overlay already in place is first
+    /// written into the backing file, which then holds the drive as it is
+    /// now.
+    pub fn start_overlay(&mut self, size: u64) -> Result<(), SyncIoError> {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay
+                .copy_dirty_to(&self.file)
+                .map_err(SyncIoError::Overlay)?;
+            self.file.sync_data().map_err(SyncIoError::SyncAll)?;
+            overlay.clear();
+            return Ok(());
+        }
+        self.overlay = Some(Overlay::create(&self.file, size).map_err(SyncIoError::Overlay)?);
+        Ok(())
+    }
+
+    /// Drop the overlay's writes (an in-place reset). Returns their bytes.
+    pub fn reset_overlay(&mut self) -> Option<u64> {
+        self.overlay.as_mut().map(Overlay::clear)
     }
 
     pub fn read(
@@ -102,43 +175,41 @@ impl SyncFileEngine {
         addr: GuestAddress,
         count: u32,
     ) -> Result<u32, SyncIoError> {
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(SyncIoError::Seek)?;
         let slice = mem
             .get_slice(addr, count as usize)
             .map_err(SyncIoError::Transfer)?;
         // SAFETY: `get_slice` checked that `count` bytes at this address are guest memory, which
         // the device keeps mapped. The copy carries no bitmap: vm-memory would mark the whole
         // remainder dirty if a read failed, so marking is done below for the bytes read.
-        let mut unmarked =
+        let unmarked =
             unsafe { VolatileSlice::new(slice.ptr_guard_mut().as_ptr(), count as usize) };
+        let runs = match &self.overlay {
+            Some(overlay) => overlay.runs(offset, u64::from(count)),
+            None => vec![(offset, u64::from(count), false)],
+        };
 
         // Read until the buffer is full, then mark dirty exactly what was read. A failed `read`
         // writes nothing, so what the earlier ones filled is all there is to mark either way.
         let mut filled = 0;
-        let result = loop {
-            if unmarked.is_empty() {
-                break Ok(());
+        let mut result = Ok(());
+        for (run_offset, run_len, in_overlay) in runs {
+            let file = match (&mut self.overlay, in_overlay) {
+                (Some(overlay), true) => &mut overlay.file,
+                _ => &mut self.file,
+            };
+            file.seek(SeekFrom::Start(run_offset))
+                .map_err(SyncIoError::Seek)?;
+            // `filled` and `run_len` stay within `count`.
+            let dst = unmarked
+                .subslice(filled, usize::try_from(run_len).unwrap())
+                .unwrap();
+            let (read, run_result) = fill(file, dst);
+            filled += read;
+            if run_result.is_err() {
+                result = run_result;
+                break;
             }
-            // `unmarked` carries no bitmap, so vm-memory marks nothing; see above.
-            #[expect(clippy::disallowed_methods)]
-            match self.file.read_volatile(&mut unmarked) {
-                Ok(0) => {
-                    break Err(VolatileMemoryError::IOError(std::io::Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "failed to fill whole buffer",
-                    )));
-                }
-                Ok(read) => {
-                    filled += read;
-                    // `read` cannot exceed the slice's length.
-                    unmarked = unmarked.offset(read).unwrap();
-                }
-                Err(VolatileMemoryError::IOError(err)) if err.kind() == ErrorKind::Interrupted => {}
-                Err(err) => break Err(err),
-            }
-        };
+        }
         slice.bitmap().mark_dirty(0, filled);
         result.map_err(|err| SyncIoError::Transfer(err.into()))?;
         Ok(count)
@@ -151,16 +222,31 @@ impl SyncFileEngine {
         addr: GuestAddress,
         count: u32,
     ) -> Result<u32, SyncIoError> {
-        self.file
-            .seek(SeekFrom::Start(offset))
+        let file = match self.overlay.as_mut() {
+            Some(overlay) => {
+                overlay
+                    .prepare_write(&self.file, offset, u64::from(count))
+                    .map_err(SyncIoError::Overlay)?;
+                &mut overlay.file
+            }
+            None => &mut self.file,
+        };
+        file.seek(SeekFrom::Start(offset))
             .map_err(SyncIoError::Seek)?;
         mem.get_slice(addr, count as usize)
-            .and_then(|slice| Ok(self.file.write_all_volatile(&slice)?))
+            .and_then(|slice| Ok(file.write_all_volatile(&slice)?))
             .map_err(SyncIoError::Transfer)?;
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.finish_write(offset, u64::from(count));
+        }
         Ok(count)
     }
 
     pub fn flush(&mut self) -> Result<(), SyncIoError> {
+        if let Some(overlay) = &self.overlay {
+            // The backing file is not written while the overlay is in place.
+            return overlay.sync().map_err(SyncIoError::SyncAll);
+        }
         // flush() first to force any cached data out of rust buffers.
         self.file.flush().map_err(SyncIoError::Flush)?;
         // Sync data out to physical media on host.
@@ -168,6 +254,12 @@ impl SyncFileEngine {
     }
 
     pub fn discard(&mut self, range: (u64, u32)) -> Result<u32, SyncIoError> {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay
+                .discard(&self.file, range.0, u64::from(range.1))
+                .map_err(SyncIoError::Discard)?;
+            return Ok(range.1);
+        }
         file_discard_range(&self.file, range).map_err(SyncIoError::Discard)
     }
 }

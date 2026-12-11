@@ -1038,9 +1038,10 @@ paths:
       summary: Marks the paused microVM's state as its in-place reset point.
       description:
         Records the vCPU, interrupt controller and device state, a copy of
-        guest memory and a reflink copy of every writable drive, replacing
-        any earlier mark. The microVM must be paused. aarch64 only; only
-        MMIO virtio-block (Sync engine) and virtio-net devices are supported.
+        guest memory, and starts a copy-on-write overlay on every writable
+        drive, replacing any earlier mark. The microVM must be paused.
+        aarch64 only; only MMIO virtio-block (Sync engine), virtio-net and
+        virtio-vsock devices are supported.
       operationId: markResetPoint
       parameters:
         - name: body
@@ -2282,7 +2283,9 @@ definitions:
         description: Time spent on guest memory, in microseconds.
       disk_bytes:
         type: integer
-        description: Bytes of drive data copied back.
+        description:
+          Bytes of drive data written since the mark and dropped, in whole
+          4 KiB chunks. No drive data is copied.
       disks_us:
         type: integer
         description: Time spent on drives, in microseconds.
