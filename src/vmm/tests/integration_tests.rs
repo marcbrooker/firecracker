@@ -313,6 +313,7 @@ fn verify_create_snapshot(
         false => SnapshotType::Full,
     };
     let snapshot_params = CreateSnapshotParams {
+        drive_outputs: Vec::new(),
         snapshot_type,
         snapshot_path: snapshot_file.as_path().to_path_buf(),
         mem_file_path: memory_file.as_path().to_path_buf(),
@@ -499,6 +500,7 @@ fn snapshot_paused_microvm(
     RuntimeApiController::new(vmm.clone())
         .handle_request(
             VmmAction::CreateSnapshot(CreateSnapshotParams {
+                drive_outputs: Vec::new(),
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: snapshot_file.as_path().to_path_buf(),
                 mem_file_path: memory_file.as_path().to_path_buf(),

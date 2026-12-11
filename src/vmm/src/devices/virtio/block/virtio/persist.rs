@@ -137,6 +137,44 @@ impl VirtioBlock {
             .ok_or_else(|| format!("drive {id} was not marked"))
     }
 
+    /// Write the drive's current contents to a new file at `path`
+    /// (`io::overlay::write_out`). Returns the bytes taken from the overlay.
+    pub fn write_out(&self, path: &std::path::Path, sync: bool) -> Result<u64, String> {
+        let id = &self.config.drive_id;
+        let disk = match &self.state {
+            BlockRuntimeState::Inline(worker) => &worker.resources.disk,
+            BlockRuntimeState::Configuring(resources, _) if !resources.is_empty() => {
+                &resources[0].disk
+            }
+            _ => {
+                return Err(format!(
+                    "drive {id}: cannot be written out with worker threads"
+                ));
+            }
+        };
+        if matches!(disk.file_engine, FileEngine::Vmdk(_)) {
+            return Err(format!("drive {id}: a VMDK drive cannot be written out"));
+        }
+        super::io::overlay::write_out(
+            disk.file_engine.file(),
+            disk.file_engine.overlay(),
+            disk.nsectors << super::SECTOR_SHIFT,
+            path,
+            sync,
+        )
+        .map_err(|e| format!("drive {id}: writing to {}: {e}", path.display()))
+    }
+
+    /// Point a saved state at another backing file.
+    pub fn set_disk_path(state: &mut VirtioBlockState, path: String) {
+        state.disk_path = path;
+    }
+
+    /// The id of the drive a saved state is for.
+    pub fn state_id(state: &VirtioBlockState) -> &str {
+        &state.id
+    }
+
     /// Bytes written since the mark, if the drive has an overlay.
     pub fn overlay_bytes(&self) -> Option<u64> {
         match &self.state {

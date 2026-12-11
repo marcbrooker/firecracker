@@ -152,10 +152,63 @@ pub fn create_snapshot(
 ) -> Result<(), CreateSnapshotError> {
     vmm.can_snapshot(params.snapshot_type)
         .map_err(CreateSnapshotError::MicrovmState)?;
+    let not_allowed =
+        |msg: String| CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(msg));
 
-    let microvm_state = vmm
+    // A drive with writes since an in-place reset mark has them only in its
+    // overlay, so it must be written out; every drive named must exist.
+    let writing_out = !params.drive_outputs.is_empty() || vmm.reset_point.is_some();
+    if writing_out {
+        let mut found = Vec::new();
+        vmm.device_manager
+            .for_each_drive(|id, block| {
+                found.push(id.to_string());
+                let listed = params.drive_outputs.iter().any(|o| o.drive_id == id);
+                if !listed && block.overlay_bytes().is_some_and(|b| b > 0) {
+                    return Err(format!(
+                        "drive {id} has writes since the in-place reset mark that its backing \
+                         file does not hold: name a file for it in drive_outputs"
+                    ));
+                }
+                Ok(())
+            })
+            .map_err(not_allowed)?;
+        if let Some(o) = params
+            .drive_outputs
+            .iter()
+            .find(|o| !found.contains(&o.drive_id))
+        {
+            return Err(not_allowed(format!("no virtio-block drive {}", o.drive_id)));
+        }
+    }
+
+    let mut microvm_state = vmm
         .save_state(vm_info)
         .map_err(CreateSnapshotError::MicrovmState)?;
+
+    // The drives are flushed (`save_state`) and the guest is paused.
+    if !params.drive_outputs.is_empty() {
+        vmm.device_manager
+            .for_each_drive(|id, block| {
+                if let Some(o) = params.drive_outputs.iter().find(|o| o.drive_id == id) {
+                    block.write_out(&o.path, params.sync_snapshot_files)?;
+                }
+                Ok(())
+            })
+            .map_err(not_allowed)?;
+        for o in &params.drive_outputs {
+            let path = o.path.to_string_lossy().into_owned();
+            if !microvm_state
+                .device_states
+                .set_drive_path(&o.drive_id, path)
+            {
+                return Err(not_allowed(format!(
+                    "no saved state for drive {}",
+                    o.drive_id
+                )));
+            }
+        }
+    }
 
     snapshot_state_to_file(
         &microvm_state,
@@ -1027,6 +1080,7 @@ mod tests {
         let snapshot_file = TempFile::new().unwrap();
         let mem_file = TempFile::new().unwrap();
         let mut params = CreateSnapshotParams {
+            drive_outputs: Vec::new(),
             snapshot_type: SnapshotType::Diff,
             snapshot_path: snapshot_file.as_path().to_path_buf(),
             mem_file_path: mem_file.as_path().to_path_buf(),

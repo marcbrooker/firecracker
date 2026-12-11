@@ -91,6 +91,23 @@ pub struct CreateSnapshotParams {
     /// Activated virtio-block devices are always fsync'd, independently of this.
     #[serde(default = "default_sync_snapshot_files")]
     pub sync_snapshot_files: bool,
+    /// Drives to write out with the snapshot: Firecracker writes each
+    /// drive's current contents to a new file, and the snapshot names that
+    /// file as the drive's backing file. A drive with writes since an
+    /// in-place reset mark must be listed: its backing file then holds the
+    /// drive as it was at the mark (`crate::reset`).
+    #[serde(default)]
+    pub drive_outputs: Vec<DriveOutput>,
+}
+
+/// A drive to write out with a snapshot ([`CreateSnapshotParams::drive_outputs`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriveOutput {
+    /// The drive's id.
+    pub drive_id: String,
+    /// Where to write its contents. A file there is replaced.
+    pub path: PathBuf,
 }
 
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].

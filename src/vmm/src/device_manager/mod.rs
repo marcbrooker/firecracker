@@ -811,6 +811,21 @@ impl DeviceManager {
         }
     }
 
+    /// Call `f(drive_id, device)` for every virtio-block drive (MMIO
+    /// transport only).
+    pub fn for_each_drive(
+        &self,
+        f: impl FnMut(
+            &str,
+            &mut crate::devices::virtio::block::virtio::VirtioBlock,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match &self.virtio_devices {
+            VirtioDevices::Mmio(mmio) => mmio.for_each_drive(f),
+            _ => Err("only drives on the MMIO transport can be written out".into()),
+        }
+    }
+
     /// Call `f(drive_id, device)` for every writable virtio-block drive.
     pub fn for_each_writable_drive(
         &self,
@@ -901,6 +916,25 @@ pub struct DevicesState {
 }
 
 impl DevicesState {
+    /// Name `path` as the backing file of the virtio-block drive `drive_id`
+    /// in this state. Returns whether the drive was found.
+    pub fn set_drive_path(&mut self, drive_id: &str, path: String) -> bool {
+        use crate::devices::virtio::block::persist::BlockState;
+        use crate::devices::virtio::block::virtio::VirtioBlock;
+        let VirtioDevicesState::Mmio(states) = &mut self.virtio_state else {
+            return false;
+        };
+        for dev in &mut states.block_devices {
+            if let BlockState::Virtio(block) = &mut dev.device_state
+                && VirtioBlock::state_id(block) == drive_id
+            {
+                VirtioBlock::set_disk_path(block, path);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Restore the pmem devices of this state. Each one registers a memslot, so this runs before
     /// the vCPUs are created and the result is handed to [`DeviceManager::restore`], see
     /// [`KvmVm::create_vcpus`].

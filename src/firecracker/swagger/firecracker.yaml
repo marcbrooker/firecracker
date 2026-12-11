@@ -2147,6 +2147,31 @@ definitions:
           in the host page cache, so same-host reads still see the full
           contents. Block device backing files are always fsync'd regardless of
           this setting.
+      drive_outputs:
+        type: array
+        description:
+          Drives to write out with the snapshot. Firecracker writes each
+          drive's current contents to a new file (a reflink of the backing
+          file where the filesystem allows it, else a sparse copy), and the
+          snapshot names that file as the drive's backing file. A drive with
+          writes since an in-place reset mark must be listed, because its
+          backing file holds the drive as it was at the mark. The files are
+          synced if sync_snapshot_files is.
+        items:
+          $ref: "#/definitions/DriveOutput"
+
+  DriveOutput:
+    type: object
+    required:
+      - drive_id
+      - path
+    properties:
+      drive_id:
+        type: string
+        description: The drive's id.
+      path:
+        type: string
+        description: Where to write the drive. A file there is replaced.
 
   NetworkOverride:
     type: object

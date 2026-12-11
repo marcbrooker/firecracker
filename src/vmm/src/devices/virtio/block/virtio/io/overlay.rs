@@ -322,6 +322,74 @@ impl Overlay {
     }
 }
 
+/// `FICLONE` from linux/fs.h: `_IOW(0x94, 9, int)`.
+const FICLONE: libc::c_ulong = 0x4004_9409;
+
+/// Write the drive's current contents (`base`, with `overlay` over it) to
+/// a new file at `path`, replacing any file there. The backing file is
+/// reflinked where the filesystem can, else copied with its holes kept;
+/// then the overlay's chunks are written over it. Returns the bytes taken
+/// from the overlay.
+pub fn write_out(
+    base: &File,
+    overlay: Option<&Overlay>,
+    size: u64,
+    path: &Path,
+    sync: bool,
+) -> io::Result<u64> {
+    let dst = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    // SAFETY: both fds are valid open files; the result is checked.
+    let cloned = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, base.as_raw_fd()) } == 0;
+    if !cloned {
+        dst.set_len(size)?;
+        let mut offset = 0u64;
+        while offset < size {
+            let off = libc::off_t::try_from(offset)
+                .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+            // SAFETY: `base` is a valid fd; the result is checked.
+            let data = unsafe { libc::lseek(base.as_raw_fd(), off, libc::SEEK_DATA) };
+            if data < 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::ENXIO) => break,
+                    // No SEEK_DATA (a block device): copy it all.
+                    Some(libc::EINVAL) => {
+                        copy_range(base, &dst, offset, size - offset)?;
+                        break;
+                    }
+                    _ => return Err(err),
+                }
+            }
+            // SAFETY: as above.
+            let hole = unsafe { libc::lseek(base.as_raw_fd(), data, libc::SEEK_HOLE) };
+            if hole < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Both are non-negative: checked above.
+            let (data, hole) = (data.cast_unsigned(), hole.cast_unsigned().min(size));
+            if data >= size {
+                break;
+            }
+            copy_range(base, &dst, data, hole - data)?;
+            offset = hole;
+        }
+    }
+    dst.set_len(size)?;
+    let bytes = match overlay {
+        Some(overlay) => overlay.copy_dirty_to(&dst)?,
+        None => 0,
+    };
+    if sync {
+        dst.sync_all()?;
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use vmm_sys_util::tempfile::TempFile;
@@ -408,5 +476,27 @@ mod tests {
             ]
         );
         assert_eq!(ov.dirty_runs(), vec![(2 * CHUNK, 2 * CHUNK)]);
+    }
+
+    #[test]
+    fn test_write_out() {
+        let (_tmp, base) = base();
+        let mut ov = Overlay::create(&base, SIZE).unwrap();
+        write(&base, &mut ov, 5 * CHUNK, &vec![9u8; 512]);
+        let out = TempFile::new().unwrap();
+        let bytes = write_out(&base, Some(&ov), SIZE, out.as_path(), false).unwrap();
+        assert_eq!(bytes, CHUNK);
+        let mut got = vec![0u8; usize::try_from(SIZE).unwrap()];
+        File::open(out.as_path())
+            .unwrap()
+            .read_exact_at(&mut got, 0)
+            .unwrap();
+        assert_eq!(got, view(&base, &ov, 0, SIZE));
+        assert_eq!(std::fs::metadata(out.as_path()).unwrap().len(), SIZE);
+
+        // Flattening into the backing file gives the same drive.
+        ov.copy_dirty_to(&base).unwrap();
+        ov.clear();
+        assert_eq!(view(&base, &ov, 0, SIZE), got);
     }
 }

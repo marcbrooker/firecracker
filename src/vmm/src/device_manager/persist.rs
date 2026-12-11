@@ -729,6 +729,27 @@ impl MMIOVirtioDevices {
         })
     }
 
+    /// Call `f(drive_id, device)` for every virtio-block drive.
+    pub fn for_each_drive(
+        &self,
+        mut f: impl FnMut(
+            &str,
+            &mut crate::devices::virtio::block::virtio::VirtioBlock,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.for_each_virtio_mmio_device(|dtype, devid, device| {
+            if *dtype != VirtioDeviceType::Block {
+                return Ok(());
+            }
+            let transport = device.inner.lock().expect("Poisoned lock");
+            let mut locked = transport.locked_device();
+            match locked.as_mut_any().downcast_mut::<Block>().unwrap() {
+                Block::Virtio(b) => f(devid, b),
+                _ => Ok(()),
+            }
+        })
+    }
+
     /// Put every virtio device back to `states` in place (see `crate::reset`).
     /// Returns the number of network frames dropped from the backends, and
     /// the number of vsock connections closed.

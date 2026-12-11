@@ -166,6 +166,7 @@ mod tests {
             "mem_file_path": "bar"
         }"#;
         let expected_config = CreateSnapshotParams {
+            drive_outputs: Vec::new(),
             snapshot_type: SnapshotType::Diff,
             snapshot_path: PathBuf::from("foo"),
             mem_file_path: PathBuf::from("bar"),
@@ -183,6 +184,7 @@ mod tests {
             "sync_snapshot_files": false
         }"#;
         let expected_config = CreateSnapshotParams {
+            drive_outputs: Vec::new(),
             snapshot_type: SnapshotType::Diff,
             snapshot_path: PathBuf::from("foo"),
             mem_file_path: PathBuf::from("bar"),
@@ -198,6 +200,7 @@ mod tests {
             "mem_file_path": "bar"
         }"#;
         let expected_config = CreateSnapshotParams {
+            drive_outputs: Vec::new(),
             snapshot_type: SnapshotType::Full,
             snapshot_path: PathBuf::from("foo"),
             mem_file_path: PathBuf::from("bar"),
@@ -207,6 +210,32 @@ mod tests {
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
             VmmAction::CreateSnapshot(expected_config)
         );
+
+        let body = r#"{
+            "snapshot_path": "foo",
+            "mem_file_path": "bar",
+            "drive_outputs": [{"drive_id": "data", "path": "/out/data.img"}]
+        }"#;
+        let expected_config = CreateSnapshotParams {
+            drive_outputs: vec![vmm::vmm_config::snapshot::DriveOutput {
+                drive_id: "data".into(),
+                path: PathBuf::from("/out/data.img"),
+            }],
+            snapshot_type: SnapshotType::Full,
+            snapshot_path: PathBuf::from("foo"),
+            mem_file_path: PathBuf::from("bar"),
+            sync_snapshot_files: true,
+        };
+        assert_eq!(
+            vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
+            VmmAction::CreateSnapshot(expected_config)
+        );
+        let body = r#"{
+            "snapshot_path": "foo",
+            "mem_file_path": "bar",
+            "drive_outputs": [{"drive_id": "data", "path": "x", "bogus": 1}]
+        }"#;
+        parse_put_snapshot(&Body::new(body), Some("create")).unwrap_err();
 
         let invalid_body = r#"{
             "invalid_field": "foo",

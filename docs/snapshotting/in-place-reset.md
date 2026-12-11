@@ -161,6 +161,28 @@ it grows to the most the guest wrote in one cycle and stays there.
   holds the drive as it is now.
 - The bitmap costs 32 KiB per GiB of drive.
 
+### Snapshots of a marked microVM
+
+While marked, a drive's backing file is the drive as it was at the mark, not as
+it is now. To snapshot a marked microVM whose guest has written to a drive, name
+a file for that drive in `drive_outputs`; without one the snapshot is refused.
+Firecracker writes the drive's current contents there and the snapshot names
+that file as the drive's backing file, so a restore of the snapshot uses it. The
+mark stays, and later resets work as before.
+
+```bash
+curl --unix-socket /tmp/firecracker.socket -X PUT \
+    'http://localhost/snapshot/create' -d '{
+        "snapshot_path": "./vmstate", "mem_file_path": "./mem",
+        "drive_outputs": [{"drive_id": "data", "path": "./data.img"}]
+    }'
+```
+
+The file is a reflink of the backing file where the filesystem allows it (XFS,
+btrfs), else a copy that keeps the backing file's holes, with the overlay's
+chunks written over it. `drive_outputs` works without a mark too, for any
+virtio-block drive on the MMIO transport.
+
 ## Limits
 
 - aarch64 only.
