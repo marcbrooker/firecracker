@@ -75,6 +75,12 @@ curl --unix-socket /tmp/firecracker.socket -X PUT \
   write-one-to-clear registers, so writing the saved state alone would keep an
   interrupt the guest was handling when paused active, and the guest would never
   see that line again.
+  - The arch timer interrupts are the exception: KVM maps them to hardware and
+    ignores a write of their active state from userspace. If the guest was
+    handling one when paused, the reset re-initializes that vCPU
+    (`KVM_ARM_VCPU_INIT`, then every register, as a restore does), which ends
+    it; `reinit_vcpus` in the response counts these. Without this, the guest
+    would never get another timer interrupt.
   - Registers the guest cannot change are not set: the ID and cache-type
     registers, the CCSIDR values and the firmware pseudo-registers (84 of 257 on
     a Graviton host).
