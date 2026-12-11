@@ -7,6 +7,8 @@ pub mod byte_order;
 pub mod net;
 /// Module with external libc functions
 pub mod signal;
+/// System call wrappers for in-place reset, stubbed under Kani
+pub(crate) mod sys;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};

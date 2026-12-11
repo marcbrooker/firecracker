@@ -71,6 +71,71 @@ struct Split {
     req: std::sync::Mutex<Option<PendingRequest>>,
 }
 
+impl Split {
+    /// Record one part's result: the bytes it read, or a negative errno.
+    /// Returns the request's result, the bytes of all parts or the first
+    /// error, when this was the last part; `None` before.
+    fn complete(&self, part: Result<u32, i32>) -> Option<i32> {
+        match part {
+            Ok(n) => {
+                self.bytes.fetch_add(n, Ordering::AcqRel);
+            }
+            Err(errno) => {
+                let _ = self
+                    .error
+                    .compare_exchange(0, errno, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return None;
+        }
+        let error = self.error.load(Ordering::Acquire);
+        Some(if error != 0 {
+            error
+        } else {
+            i32::try_from(self.bytes.load(Ordering::Acquire)).unwrap_or(i32::MAX)
+        })
+    }
+}
+
+/// One operation of a split read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Part {
+    /// Offset of its bytes in the request's guest buffer.
+    at: u32,
+    /// Its length.
+    len: u32,
+    /// Where it reads in the file.
+    file_offset: u64,
+    /// Whether it reads the overlay (else the backing file).
+    in_overlay: bool,
+}
+
+/// The operations of a read of `count` bytes at `offset` whose bytes come
+/// in `runs` (offset, length, in overlay): one per run, each reading its
+/// own bytes of the guest buffer. Panics if the runs do not tile the
+/// request exactly, in order, so no part outside it is ever submitted.
+fn split_parts(offset: u64, count: u32, runs: &[(u64, u64, bool)]) -> Vec<Part> {
+    let mut parts = Vec::with_capacity(runs.len());
+    let mut at = 0u32;
+    for &(run_offset, run_len, in_overlay) in runs {
+        // Every run starts where the last one ended and stays within the
+        // request; `Overlay::runs` makes them so.
+        assert_eq!(run_offset, offset + u64::from(at));
+        let len = u32::try_from(run_len).unwrap();
+        assert!(len > 0 && len <= count - at);
+        parts.push(Part {
+            at,
+            len,
+            file_offset: run_offset,
+            in_overlay,
+        });
+        at += len;
+    }
+    assert_eq!(at, count);
+    parts
+}
+
 #[derive(Debug)]
 enum Slot {
     Whole(PendingRequest),
@@ -259,27 +324,32 @@ impl AsyncFileEngine {
             error: AtomicI32::new(0),
             req: std::sync::Mutex::new(Some(req)),
         });
-        for (run_offset, run_len, in_overlay) in runs {
-            let at = run_offset - offset;
-            let part = WrappedRequest {
-                addr: Some(addr.unchecked_add(at)),
+        for part in split_parts(offset, count, &runs) {
+            let wrapped = WrappedRequest {
+                addr: Some(addr.unchecked_add(u64::from(part.at))),
                 slot: Slot::Part(Arc::clone(&split)),
             };
-            let fd = if in_overlay { OVERLAY_FD } else { BASE_FD };
-            // `at + run_len` stays within `count`, so both fit.
+            let fd = if part.in_overlay { OVERLAY_FD } else { BASE_FD };
+            // The kernel writes `part.len` bytes at `buf + part.at`, within
+            // the request's `count` bytes of guest memory (`split_parts`).
             let op = Operation::read(
                 fd,
-                buf as usize + usize::try_from(at).unwrap(),
-                u32::try_from(run_len).unwrap(),
-                run_offset,
-                part,
+                buf as usize + part.at as usize,
+                part.len,
+                part.file_offset,
+                wrapped,
             );
             if let Err((err, _)) = self.ring.push(op) {
                 // Not expected after the checks above; the parts pushed
                 // complete and end the request with this error.
-                split.error.store(-libc::EIO, Ordering::Relaxed);
-                split.remaining.fetch_sub(1, Ordering::AcqRel);
                 crate::logger::error!("pushing part of a split read: {err}");
+                if split.complete(Err(-libc::EIO)).is_some() {
+                    // No part was pushed: the request fails here.
+                    return Err(RequestError {
+                        req: split.req.lock().unwrap().take().unwrap(),
+                        error: AsyncIoError::IoUring(err),
+                    });
+                }
             }
         }
         Ok(())
@@ -434,31 +504,11 @@ impl AsyncFileEngine {
                     return Ok(Some(Cqe::new(raw, req)));
                 }
                 Slot::Part(split) => {
-                    match res {
-                        Ok(n) => {
-                            split.bytes.fetch_add(n, Ordering::AcqRel);
-                        }
-                        Err(err) => {
-                            let errno = err.raw_os_error().unwrap_or(-libc::EIO);
-                            let _ = split.error.compare_exchange(
-                                0,
-                                errno,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            );
-                        }
+                    let part = res.map_err(|err| err.raw_os_error().unwrap_or(-libc::EIO));
+                    if let Some(raw) = split.complete(part) {
+                        let req = split.req.lock().unwrap().take().unwrap();
+                        return Ok(Some(Cqe::new(raw, req)));
                     }
-                    if split.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
-                        continue;
-                    }
-                    let error = split.error.load(Ordering::Acquire);
-                    let raw = if error != 0 {
-                        error
-                    } else {
-                        i32::try_from(split.bytes.load(Ordering::Acquire)).unwrap_or(i32::MAX)
-                    };
-                    let req = split.req.lock().unwrap().take().unwrap();
-                    return Ok(Some(Cqe::new(raw, req)));
                 }
             }
         }

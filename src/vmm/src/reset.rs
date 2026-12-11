@@ -155,42 +155,157 @@ fn reset_memory(
                 continue;
             }
             let words = &bits[region.slot_words(i)];
-            let base = i * region.slot_size;
             let dst = slot.slice.ptr_guard_mut().as_ptr();
-            let npages = slot.slice.len() / page;
-            let mut p = 0;
-            while p < npages {
-                if !bit(words, p) {
-                    p += 1;
-                    continue;
-                }
-                let start = p;
-                while p < npages && bit(words, p) {
-                    p += 1;
-                }
-                let mut q = start;
-                while q < p {
-                    let (refetch, k) = match src.run(base / page + q, p - q) {
-                        (Source::Refetch, k) => (true, k),
-                        (source, k) => {
-                            // SAFETY: pages `q..q + k` are within the slot;
-                            // the guest is paused and device emulation is
-                            // stopped.
-                            unsafe { put_back(dst.add(q * page), k * page, &source) };
-                            (false, k)
-                        }
-                    };
-                    if refetch {
-                        // SAFETY: as above.
-                        unsafe { src.refetch(base / page + q, k, dst.add(q * page)) }
-                            .map_err(|e| err(format!("refetching from the uffd handler: {e}")))?;
-                        stats.refetched += k as u64;
+            // SAFETY: `dst` is the slot's memory, `slot.slice.len()` bytes,
+            // page `i * slot_size / page` of the region; the guest is paused
+            // and device emulation is stopped.
+            unsafe {
+                reset_slot(
+                    dst,
+                    slot.slice.len() / page,
+                    i * region.slot_size / page,
+                    words,
+                    src,
+                    stats,
+                )
+            }?;
+        }
+    }
+    Ok(())
+}
+
+/// One memory slot of [`reset_memory_hot`]. `bits` (one per page of the
+/// slot) are the pages that may have been written; `log` is the slot's
+/// dirty log, read without clearing, and becomes the pages to write-protect
+/// again; `hist` holds the slot's pages' write history; the slot starts at
+/// page `first` of `src`'s region.
+///
+/// # Safety
+///
+/// `dst` must be page-aligned memory of `npages` pages, the slot's, not
+/// otherwise in use (the guest paused, device emulation stopped).
+#[allow(clippy::too_many_arguments)]
+unsafe fn reset_slot_hot(
+    dst: *mut u8,
+    npages: usize,
+    first: usize,
+    bits: &[u64],
+    log: &mut [u64],
+    hist: &mut [u8],
+    src: &mut Pristine,
+    stats: &mut ResetStats,
+) -> Result<(), VmmError> {
+    let page = host_page_size();
+    assert_eq!(hist.len(), npages);
+    for (w, log_w) in log.iter_mut().enumerate() {
+        let lo = w * 64;
+        if lo >= npages {
+            *log_w = 0;
+            continue;
+        }
+        let hi = (lo + 64).min(npages);
+        let bits_w = bits.get(w).copied().unwrap_or(0);
+        let hist = &mut hist[lo..hi];
+        if bits_w == 0 && *log_w == 0 && hist.iter().all(|h| *h == 0) {
+            continue;
+        }
+        // `log` becomes the set of pages to write-protect again.
+        let mut protect = 0u64;
+        for (j, h) in hist.iter_mut().enumerate() {
+            let b = 1u64 << j;
+            let mut written = false;
+            let pg = first + lo + j;
+            if bits_w & b != 0 {
+                let off = (lo + j) * page;
+                if src.page(pg).is_none() {
+                    // Not known yet: the handler has it. Fetch it from the
+                    // handler once, which also puts it back.
+                    // SAFETY: page `lo + j` is within the slot, at `off`; the
+                    // caller's contract.
+                    unsafe { src.refetch(pg, 1, dst.add(off)) }
+                        .map_err(|e| err(format!("refetching from the uffd handler: {e}")))?;
+                    stats.refetched += 1;
+                    written = true;
+                } else {
+                    // SAFETY: as above.
+                    let cur = unsafe { std::slice::from_raw_parts(dst.add(off), page) };
+                    let old = src.page(pg).unwrap();
+                    if *h != 0 {
+                        stats.compared += 1;
+                        written = cur != old;
+                    } else {
+                        written = true;
+                        stats.faulted += 1;
                     }
-                    q += k;
+                    if written {
+                        let (source, _) = src.run(pg, 1);
+                        // SAFETY: as above.
+                        unsafe { put_back(dst.add(off), page, &source) };
+                    }
                 }
-                stats.pages += (p - start) as u64;
+                if written {
+                    stats.pages += 1;
+                }
+            }
+            *h = (*h << 1) | u8::from(written);
+            if *h != 0 {
+                stats.hot += 1;
+            } else if *log_w & b != 0 {
+                protect |= b;
             }
         }
+        *log_w = protect;
+    }
+    Ok(())
+}
+
+/// Put back the pages of one memory slot whose bit is set in `words`
+/// (bit `p`: page `p` of the slot), from `src`, the slot's region at the
+/// mark, in which the slot starts at page `first`.
+///
+/// # Safety
+///
+/// `dst` must be page-aligned memory of `npages` pages, the slot's, not
+/// otherwise in use (the guest paused, device emulation stopped).
+unsafe fn reset_slot(
+    dst: *mut u8,
+    npages: usize,
+    first: usize,
+    words: &[u64],
+    src: &mut Pristine,
+    stats: &mut ResetStats,
+) -> Result<(), VmmError> {
+    let page = host_page_size();
+    let mut p = 0;
+    while p < npages {
+        if !bit(words, p) {
+            p += 1;
+            continue;
+        }
+        let start = p;
+        while p < npages && bit(words, p) {
+            p += 1;
+        }
+        let mut q = start;
+        while q < p {
+            let (refetch, k) = match src.run(first + q, p - q) {
+                (Source::Refetch, k) => (true, k),
+                (source, k) => {
+                    // SAFETY: `run` returns at most `p - q` pages, so pages
+                    // `q..q + k` are within the slot; the caller's contract.
+                    unsafe { put_back(dst.add(q * page), k * page, &source) };
+                    (false, k)
+                }
+            };
+            if refetch {
+                // SAFETY: as above.
+                unsafe { src.refetch(first + q, k, dst.add(q * page)) }
+                    .map_err(|e| err(format!("refetching from the uffd handler: {e}")))?;
+                stats.refetched += k as u64;
+            }
+            q += k;
+        }
+        stats.pages += (p - start) as u64;
     }
     Ok(())
 }
@@ -262,66 +377,20 @@ fn reset_memory_hot(
             {
                 any_logged = Some((clears.len(), w * 64 + log[w].trailing_zeros() as usize));
             }
-            for (w, log_w) in log.iter_mut().enumerate() {
-                let first = w * 64;
-                if first >= npages {
-                    *log_w = 0;
-                    continue;
-                }
-                let last = (first + 64).min(npages);
-                let hist = &mut hist_r[first_page + first..first_page + last];
-                if bits[w] == 0 && *log_w == 0 && hist.iter().all(|h| *h == 0) {
-                    continue;
-                }
-                // `log` becomes the set of pages to write-protect again.
-                let mut protect = 0u64;
-                for (j, h) in hist.iter_mut().enumerate() {
-                    let b = 1u64 << j;
-                    let mut written = false;
-                    let pg = first_page + first + j;
-                    if bits[w] & b != 0 {
-                        let off = (first + j) * page;
-                        if src.page(pg).is_none() {
-                            // Not known yet: the handler has it. Fetch it
-                            // from the handler once, which also puts it back.
-                            // SAFETY: page `pg` is within the slot at `off`;
-                            // the guest is paused.
-                            unsafe { src.refetch(pg, 1, dst.add(off)) }.map_err(|e| {
-                                err(format!("refetching from the uffd handler: {e}"))
-                            })?;
-                            stats.refetched += 1;
-                            written = true;
-                        } else {
-                            // SAFETY: `off + page` is within the slot; the
-                            // guest is paused.
-                            let cur = unsafe { std::slice::from_raw_parts(dst.add(off), page) };
-                            let old = src.page(pg).unwrap();
-                            if *h != 0 {
-                                stats.compared += 1;
-                                written = cur != old;
-                            } else {
-                                written = true;
-                                stats.faulted += 1;
-                            }
-                            if written {
-                                let (source, _) = src.run(pg, 1);
-                                // SAFETY: as above.
-                                unsafe { put_back(dst.add(off), page, &source) };
-                            }
-                        }
-                        if written {
-                            stats.pages += 1;
-                        }
-                    }
-                    *h = (*h << 1) | u8::from(written);
-                    if *h != 0 {
-                        stats.hot += 1;
-                    } else if *log_w & b != 0 {
-                        protect |= b;
-                    }
-                }
-                *log_w = protect;
-            }
+            // SAFETY: `dst` is the slot's memory, `npages` pages; the guest
+            // is paused and device emulation is stopped.
+            unsafe {
+                reset_slot_hot(
+                    dst,
+                    npages,
+                    first_page,
+                    bits,
+                    &mut log,
+                    &mut hist_r[first_page..first_page + npages],
+                    src,
+                    stats,
+                )
+            }?;
             clears.push((slot_nr, npages, log));
         }
     }

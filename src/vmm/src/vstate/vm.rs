@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -727,13 +728,8 @@ impl KvmVm {
             ..Default::default()
         };
         cap.args[0] = u64::from(kvm_bindings::KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE);
-        // SAFETY: valid VM fd and a fully initialised struct the kernel only reads.
-        let ret = unsafe {
-            vmm_sys_util::ioctl::ioctl_with_ref(self.fd(), dirty_log_ioctls::KVM_ENABLE_CAP(), &cap)
-        };
-        if ret != 0 {
-            return Err(VmError::ManualDirtyLog(errno::Error::last()));
-        }
+        crate::utils::sys::kvm_enable_cap(self.fd().as_raw_fd(), &cap)
+            .map_err(|e| VmError::ManualDirtyLog(errno::Error::new(e)))?;
         self.common.manual_dirty_log.store(true, Ordering::Release);
         Ok(())
     }
@@ -747,25 +743,8 @@ impl KvmVm {
         bitmap: &mut [u64],
         npages: usize,
     ) -> Result<(), errno::Error> {
-        let mut arg = kvm_bindings::kvm_clear_dirty_log {
-            slot,
-            num_pages: u32::try_from(npages).map_err(|_| errno::Error::new(libc::EINVAL))?,
-            first_page: 0,
-            ..Default::default()
-        };
-        arg.__bindgen_anon_1.dirty_bitmap = bitmap.as_mut_ptr().cast();
-        // SAFETY: valid VM fd; the bitmap covers `npages` bits and outlives the call.
-        let ret = unsafe {
-            vmm_sys_util::ioctl::ioctl_with_ref(
-                self.fd(),
-                dirty_log_ioctls::KVM_CLEAR_DIRTY_LOG(),
-                &arg,
-            )
-        };
-        if ret != 0 {
-            return Err(errno::Error::last());
-        }
-        Ok(())
+        crate::utils::sys::kvm_clear_dirty_log(self.fd().as_raw_fd(), slot, bitmap, npages)
+            .map_err(errno::Error::new)
     }
 
     /// Whether guest memory tracks dirty pages. Either every region does, or none does.
@@ -1050,15 +1029,6 @@ pub(crate) fn or_dirty_bitmap(dst: &mut DirtyBitmap, src: &DirtyBitmap) {
             *a |= b;
         }
     }
-}
-
-// kvm-ioctls has no KVM_CLEAR_DIRTY_LOG wrapper, and no `enable_cap` on
-// aarch64; these are the uapi definitions.
-#[allow(missing_docs)]
-mod dirty_log_ioctls {
-    use kvm_bindings::{KVMIO, kvm_clear_dirty_log, kvm_enable_cap};
-    vmm_sys_util::ioctl_iow_nr!(KVM_ENABLE_CAP, KVMIO, 0xa3, kvm_enable_cap);
-    vmm_sys_util::ioctl_iowr_nr!(KVM_CLEAR_DIRTY_LOG, KVMIO, 0xc0, kvm_clear_dirty_log);
 }
 
 #[cfg(test)]

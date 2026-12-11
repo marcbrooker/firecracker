@@ -20,8 +20,9 @@
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
+
+use crate::utils::sys;
 
 /// Bytes per tracked chunk.
 pub const CHUNK: u64 = 4096;
@@ -45,24 +46,13 @@ pub struct Overlay {
 fn tmpfile_in(dir: &Path) -> io::Result<File> {
     let cdir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
-    // SAFETY: `cdir` is a valid C string; the result is checked.
-    let fd = unsafe {
-        libc::open(
-            cdir.as_ptr(),
-            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd >= 0 {
+    let err = match sys::open_tmpfile(&cdir) {
         // SAFETY: `fd` was just opened and nothing else owns it.
-        return Ok(unsafe { File::from_raw_fd(fd) });
-    }
-    let err = io::Error::last_os_error();
-    if !matches!(
-        err.raw_os_error(),
-        Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)
-    ) {
-        return Err(err);
+        Ok(fd) => return Ok(unsafe { File::from_raw_fd(fd) }),
+        Err(e) => e,
+    };
+    if !matches!(err, libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL) {
+        return Err(io::Error::from_raw_os_error(err));
     }
     for n in 0..64u32 {
         let path = dir.join(format!(".fc-overlay-{}-{n}", std::process::id()));
@@ -92,6 +82,14 @@ fn dir_of(file: &File) -> io::Result<std::path::PathBuf> {
         .to_path_buf())
 }
 
+/// Bytes `copy_range` moves through memory at a time where the kernel
+/// cannot copy, and `zero_range` writes at a time.
+#[cfg(not(kani))]
+const BOUNCE: usize = 1 << 20;
+/// Small under Kani, so the harnesses stay tractable.
+#[cfg(kani)]
+const BOUNCE: usize = 8;
+
 /// Copy `len` bytes at `offset` from `src` to the same offset of `dst`.
 fn copy_range(src: &File, dst: &File, offset: u64, len: u64) -> io::Result<()> {
     let (mut done, mut buf) = (0u64, Vec::new());
@@ -102,40 +100,29 @@ fn copy_range(src: &File, dst: &File, offset: u64, len: u64) -> io::Result<()> {
         let want = usize::try_from(len - done)
             .unwrap_or(usize::MAX)
             .min(1 << 30);
-        // SAFETY: both fds are valid open files; the offsets are ours.
-        let n = unsafe {
-            libc::copy_file_range(
-                src.as_raw_fd(),
-                &mut off_in,
-                dst.as_raw_fd(),
-                &mut off_out,
-                want,
-                0,
-            )
-        };
-        if n > 0 {
-            done += n.unsigned_abs() as u64;
-            continue;
-        }
-        if n == 0 {
-            return Err(io::Error::from(ErrorKind::UnexpectedEof));
-        }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EINTR) => continue,
+        match sys::copy_file_range(
+            src.as_raw_fd(),
+            &mut off_in,
+            dst.as_raw_fd(),
+            &mut off_out,
+            want,
+        ) {
+            Ok(0) => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
+            Ok(n) => done += n as u64,
+            Err(libc::EINTR) => {}
             // Filesystems, or pairs of them, that cannot copy in the kernel.
-            Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => {
+            Err(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => {
                 if buf.is_empty() {
-                    buf = vec![0u8; 1 << 20];
+                    buf = vec![0u8; BOUNCE];
                 }
                 let n = usize::try_from(len - done)
                     .unwrap_or(usize::MAX)
                     .min(buf.len());
-                src.read_exact_at(&mut buf[..n], offset + done)?;
-                dst.write_all_at(&buf[..n], offset + done)?;
+                sys::pread_exact(src.as_raw_fd(), &mut buf[..n], offset + done)?;
+                sys::pwrite_all(dst.as_raw_fd(), &buf[..n], offset + done)?;
                 done += n as u64;
             }
-            _ => return Err(err),
+            Err(e) => return Err(io::Error::from_raw_os_error(e)),
         }
     }
     Ok(())
@@ -150,11 +137,15 @@ fn zero_range(file: &File, offset: u64, len: u64) -> io::Result<()> {
     if let Some(Ok(_)) = punched {
         return Ok(());
     }
-    let zeros = vec![0u8; usize::try_from(len.min(1 << 20)).unwrap()];
+    let zeros = vec![0u8; usize::try_from(len.min(BOUNCE as u64)).unwrap()];
     let mut done = 0;
     while done < len {
         let n = (len - done).min(zeros.len() as u64);
-        file.write_all_at(&zeros[..usize::try_from(n).unwrap()], offset + done)?;
+        sys::pwrite_all(
+            file.as_raw_fd(),
+            &zeros[..usize::try_from(n).unwrap()],
+            offset + done,
+        )?;
         done += n;
     }
     Ok(())
@@ -164,8 +155,12 @@ impl Overlay {
     /// An empty overlay for a drive of `size` bytes backed by `base`, in
     /// `base`'s directory.
     pub fn create(base: &File, size: u64) -> io::Result<Self> {
-        let file = tmpfile_in(&dir_of(base)?)?;
-        file.set_len(size)?;
+        Self::over(tmpfile_in(&dir_of(base)?)?, size)
+    }
+
+    /// An empty overlay in `file`, which is made `size` bytes long.
+    fn over(file: File, size: u64) -> io::Result<Self> {
+        sys::ftruncate(file.as_raw_fd(), size).map_err(io::Error::from_raw_os_error)?;
         let words = usize::try_from(size.div_ceil(CHUNK).div_ceil(64))
             .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
         Ok(Self {
@@ -322,9 +317,6 @@ impl Overlay {
     }
 }
 
-/// `FICLONE` from linux/fs.h: `_IOW(0x94, 9, int)`.
-const FICLONE: libc::c_ulong = 0x4004_9409;
-
 /// Write the drive's current contents (`base`, with `overlay` over it) to
 /// a new file at `path`, replacing any file there. The backing file is
 /// reflinked where the filesystem can, else copied with its holes kept;
@@ -343,55 +335,56 @@ pub fn write_out(
         .create(true)
         .truncate(true)
         .open(path)?;
-    // SAFETY: both fds are valid open files; the result is checked.
-    let cloned = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, base.as_raw_fd()) } == 0;
-    if !cloned {
-        dst.set_len(size)?;
-        let mut offset = 0u64;
-        while offset < size {
-            let off = libc::off_t::try_from(offset)
-                .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
-            // SAFETY: `base` is a valid fd; the result is checked.
-            let data = unsafe { libc::lseek(base.as_raw_fd(), off, libc::SEEK_DATA) };
-            if data < 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::ENXIO) => break,
-                    // No SEEK_DATA (a block device): copy it all.
-                    Some(libc::EINVAL) => {
-                        copy_range(base, &dst, offset, size - offset)?;
-                        break;
-                    }
-                    _ => return Err(err),
-                }
-            }
-            // SAFETY: as above.
-            let hole = unsafe { libc::lseek(base.as_raw_fd(), data, libc::SEEK_HOLE) };
-            if hole < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // Both are non-negative: checked above.
-            let (data, hole) = (data.cast_unsigned(), hole.cast_unsigned().min(size));
-            if data >= size {
-                break;
-            }
-            copy_range(base, &dst, data, hole - data)?;
-            offset = hole;
-        }
-    }
-    dst.set_len(size)?;
-    let bytes = match overlay {
-        Some(overlay) => overlay.copy_dirty_to(&dst)?,
-        None => 0,
-    };
+    let bytes = write_out_to(base, overlay, size, &dst)?;
     if sync {
         dst.sync_all()?;
     }
     Ok(bytes)
 }
 
+/// [`write_out`] into the empty file `dst`.
+fn write_out_to(base: &File, overlay: Option<&Overlay>, size: u64, dst: &File) -> io::Result<u64> {
+    let os_err = io::Error::from_raw_os_error;
+    if sys::ficlone(dst.as_raw_fd(), base.as_raw_fd()).is_err() {
+        sys::ftruncate(dst.as_raw_fd(), size).map_err(os_err)?;
+        let mut offset = 0u64;
+        while offset < size {
+            let data = match sys::seek_data(base.as_raw_fd(), offset) {
+                Ok(data) => data,
+                Err(libc::ENXIO) => break,
+                // No SEEK_DATA (a block device): copy it all.
+                Err(libc::EINVAL) => {
+                    copy_range(base, dst, offset, size - offset)?;
+                    break;
+                }
+                Err(e) => return Err(os_err(e)),
+            };
+            if data >= size {
+                break;
+            }
+            let hole = sys::seek_hole(base.as_raw_fd(), data)
+                .map_err(os_err)?
+                .min(size);
+            // A hole the kernel reports at or before its data would not
+            // move the loop on.
+            if hole <= data {
+                return Err(io::Error::from(ErrorKind::InvalidData));
+            }
+            copy_range(base, dst, data, hole - data)?;
+            offset = hole;
+        }
+    }
+    sys::ftruncate(dst.as_raw_fd(), size).map_err(os_err)?;
+    match overlay {
+        Some(overlay) => overlay.copy_dirty_to(dst),
+        None => Ok(0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::FileExt;
+
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;

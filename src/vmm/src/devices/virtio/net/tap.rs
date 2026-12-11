@@ -182,10 +182,8 @@ impl Tap {
         let mut buf = [0u8; 65562];
         let mut n = 0;
         while n < limit {
-            // SAFETY: `buf` is valid for writes of its length, the fd is ours
-            // and non-blocking, and the result is checked.
-            let ret = unsafe { libc::read(self.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if ret <= 0 {
+            // The fd is ours and non-blocking: an empty queue is `EAGAIN`.
+            if !matches!(crate::utils::sys::read(self.as_raw_fd(), &mut buf), Ok(1..)) {
                 break;
             }
             n += 1;

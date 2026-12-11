@@ -36,7 +36,7 @@ use std::os::unix::fs::FileExt;
 use vm_memory::GuestMemoryRegion;
 
 use crate::arch::host_page_size;
-use crate::utils::u64_to_usize;
+use crate::utils::{sys, u64_to_usize};
 use crate::vstate::memory::GuestRegionMmapExt;
 
 /// pagemap entry: page present in RAM.
@@ -87,35 +87,16 @@ unsafe impl Sync for ReadOnlyMap {}
 
 impl ReadOnlyMap {
     fn new(file: &File, offset: u64, len: usize) -> std::io::Result<Self> {
-        let offset = libc::off_t::try_from(offset)
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        // SAFETY: a fresh mapping of a valid fd; the result is checked.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED | libc::MAP_NORESERVE,
-                file.as_raw_fd(),
-                offset,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self {
-            ptr: ptr.cast(),
-            len,
-        })
+        let ptr = sys::mmap_read_shared(file.as_raw_fd(), offset, len)
+            .map_err(std::io::Error::from_raw_os_error)?;
+        Ok(Self { ptr, len })
     }
 }
 
 impl Drop for ReadOnlyMap {
     fn drop(&mut self) {
         // SAFETY: `ptr`/`len` are this value's own mapping.
-        unsafe {
-            libc::munmap(self.ptr.cast_mut().cast(), self.len);
-        }
+        unsafe { sys::munmap(self.ptr, self.len) };
     }
 }
 
@@ -250,38 +231,73 @@ impl Pristine {
         out.copies = vec![0u8; ncopies * page];
         let mut next = 0usize;
         for (i, (slot, plugged)) in region.slots().enumerate() {
-            let first = i * region.slot_size / page;
             let src = slot.slice.ptr_guard().as_ptr();
-            for p in 0..slot.slice.len() / page {
-                if !plugged {
-                    // Unplugged memory reads as zero.
-                    out.index[first + p] = ZERO_PAGE;
-                    continue;
-                }
-                if !wanted(first + p) {
-                    continue;
-                }
-                // SAFETY: page `p` is within the slot, page aligned, and the
-                // guest is paused.
-                if unsafe { is_zero(src.add(p * page), page) } {
-                    out.index[first + p] = ZERO_PAGE;
-                    continue;
-                }
-                // SAFETY: as above, and `copies` has room for page `next`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.add(p * page),
-                        out.copies.as_mut_ptr().add(next * page),
-                        page,
-                    );
-                }
-                out.index[first + p] = u32::try_from(next).unwrap();
-                next += 1;
-            }
+            // SAFETY: `src` is the slot's memory, `slot.slice.len()` bytes,
+            // page aligned; the guest is paused.
+            unsafe {
+                out.capture_slot(
+                    src,
+                    slot.slice.len() / page,
+                    i * region.slot_size / page,
+                    plugged,
+                    &wanted,
+                    &mut next,
+                )
+            };
         }
         out.copies.truncate(next * page);
         out.copies.shrink_to_fit();
         out
+    }
+
+    /// Record one memory slot of `npages` pages at `src`, the region's pages
+    /// from `first`: each page `wanted` copies is copied into `copies` at
+    /// page `*next` (and `*next` moves on), unless it is all zero.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be valid for reads of `npages` pages and 8-byte aligned,
+    /// and not written while this runs (the guest paused). `copies` must
+    /// have room for every page `wanted` copies, and `index` must cover
+    /// pages `first..first + npages`.
+    unsafe fn capture_slot(
+        &mut self,
+        src: *const u8,
+        npages: usize,
+        first: usize,
+        plugged: bool,
+        wanted: &dyn Fn(usize) -> bool,
+        next: &mut usize,
+    ) {
+        let page = self.page;
+        for p in 0..npages {
+            if !plugged {
+                // Unplugged memory reads as zero.
+                self.index[first + p] = ZERO_PAGE;
+                continue;
+            }
+            if !wanted(first + p) {
+                continue;
+            }
+            // SAFETY: page `p` is within the slot, page aligned; the
+            // caller's contract.
+            if unsafe { is_zero(src.add(p * page), page) } {
+                self.index[first + p] = ZERO_PAGE;
+                continue;
+            }
+            assert!((*next + 1) * page <= self.copies.len());
+            // SAFETY: as above, and `copies` has room for page `*next`,
+            // checked just above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.add(p * page),
+                    self.copies.as_mut_ptr().add(*next * page),
+                    page,
+                );
+            }
+            self.index[first + p] = u32::try_from(*next).unwrap();
+            *next += 1;
+        }
     }
 
     /// Page `p` of the region as it was at the mark, or `None` if it must be
@@ -350,9 +366,8 @@ impl Pristine {
     ) -> std::io::Result<()> {
         let page = self.page;
         // SAFETY: the caller's contract; the range is guest memory.
-        if unsafe { libc::madvise(dst.cast(), k * page, libc::MADV_DONTNEED) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        unsafe { sys::madvise_dontneed(dst, k * page) }
+            .map_err(std::io::Error::from_raw_os_error)?;
         for j in 0..k {
             assert_eq!(self.index[p + j], FROM_BASE);
             // Reading the page faults it in from the handler.
