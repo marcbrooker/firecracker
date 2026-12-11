@@ -86,6 +86,8 @@ pub struct ResetStats {
     pub dropped_frames: u64,
     /// Vsock connections (and host sockets waiting to connect) closed.
     pub closed_vsock_connections: u64,
+    /// vCPUs re-initialized because an arch timer interrupt was active.
+    pub reinit_vcpus: u64,
     /// Time spent on guest memory, microseconds.
     pub memory_us: u64,
     /// Bytes of drive data copied back (whole-file reflinks not counted).
@@ -595,10 +597,21 @@ impl Vmm {
             .map_err(err)?;
         stats.dropped_frames = frames as u64;
         stats.closed_vsock_connections = conns as u64;
-        kvm_vm.reset_vcpus(&rp.vcpus)?;
+        #[cfg(target_arch = "aarch64")]
+        let mpidrs: Vec<u64> = rp.vcpus.iter().map(|v| v.mpidr).collect();
+        // A vCPU paused while its guest handled an arch timer interrupt
+        // must be re-initialized: nothing else ends that interrupt.
+        #[cfg(target_arch = "aarch64")]
+        let reinit = kvm_vm
+            .get_irqchip()
+            .timer_active(&mpidrs)
+            .map_err(|e| err(format!("GIC: {e}")))?;
+        #[cfg(target_arch = "x86_64")]
+        let reinit = vec![false; rp.vcpus.len()];
+        stats.reinit_vcpus = reinit.iter().filter(|r| **r).count() as u64;
+        kvm_vm.reset_vcpus(&rp.vcpus, &reinit)?;
         #[cfg(target_arch = "aarch64")]
         {
-            let mpidrs: Vec<u64> = rp.vcpus.iter().map(|v| v.mpidr).collect();
             kvm_vm
                 .get_irqchip()
                 .reset_device(&mpidrs, &rp.state.vm_state.gic)

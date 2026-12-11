@@ -380,14 +380,15 @@ impl KvmVm {
     pub fn reset_vcpus(
         &self,
         states: &[Arc<crate::vstate::vcpu::VcpuState>],
+        reinit: &[bool],
     ) -> Result<(), crate::VmmError> {
         let mut handles = self.vcpus_handles();
-        if handles.len() != states.len() {
+        if handles.len() != states.len() || reinit.len() != states.len() {
             return Err(crate::VmmError::VcpuMessage);
         }
-        for (handle, state) in handles.iter_mut().zip(states) {
+        for ((handle, state), reinit) in handles.iter_mut().zip(states).zip(reinit) {
             handle
-                .send_event(crate::VcpuEvent::ResetState(state.clone()))
+                .send_event(crate::VcpuEvent::ResetState(state.clone(), *reinit))
                 .map_err(|_| crate::VmmError::VcpuMessage)?;
         }
         for handle in handles.iter() {

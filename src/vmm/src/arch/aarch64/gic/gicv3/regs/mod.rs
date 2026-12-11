@@ -52,6 +52,14 @@ pub fn clear_irq_state(gic_device: &DeviceFd, mpidrs: &[u64]) -> Result<(), GicE
     Ok(())
 }
 
+/// For each vCPU in `mpidrs`, the SGIs and PPIs that are active now.
+pub fn active_sgi_ppi(gic_device: &DeviceFd, mpidrs: &[u64]) -> Result<Vec<u32>, GicError> {
+    mpidrs
+        .iter()
+        .map(|mpidr| redist_regs::active_sgi_ppi(gic_device, *mpidr))
+        .collect()
+}
+
 /// Restore the distributor, redistributor and CPU interface registers of
 /// `state`, not the ITS.
 pub fn restore_irq_state(

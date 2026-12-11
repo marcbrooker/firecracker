@@ -2272,6 +2272,11 @@ definitions:
         description:
           Vsock connections, and host sockets waiting to connect, that the
           reset closed. The guest's side of them went back with its memory.
+      reinit_vcpus:
+        type: integer
+        description:
+          vCPUs re-initialized because the guest was handling an arch timer
+          interrupt when paused.
       memory_us:
         type: integer
         description: Time spent on guest memory, in microseconds.
