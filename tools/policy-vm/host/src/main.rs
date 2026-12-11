@@ -446,6 +446,15 @@ fn boot(dir: &Path) -> (Fc, Door) {
             Door::Bell(listener.accept().expect("doorbell connects").0)
         }
     };
+    // Die with this process, however it ends (a timeout, the watchdog).
+    // SAFETY: prctl is async-signal-safe; it only sets a flag on the child.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
     let child = cmd
         .stdin(Stdio::null())
         .stdout(console.try_clone().unwrap())
@@ -760,11 +769,13 @@ fn pool(k: usize, n: usize, names: &[&str], dir: &Path) -> Vec<serde_json::Value
                 barrier.wait();
                 let cpu0 = proc_cpu_ns(vm.pid);
                 let mut lat = Vec::with_capacity(n);
+                let mut reinits = 0u64;
                 for _ in 0..n {
                     let t0 = Instant::now();
                     me.1.store(0, Relaxed);
                     let stats = vm.fc.ok("PUT", "/snapshot/reset", r#"{"resume_vm": true}"#);
-                    drop(stats);
+                    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap_or_default();
+                    reinits += stats["reinit_vcpus"].as_u64().unwrap_or(0);
                     me.1.store(1, Relaxed);
                     if let Door::Vsock { conn, .. } = &mut vm.door {
                         *conn = None;
@@ -788,7 +799,7 @@ fn pool(k: usize, n: usize, names: &[&str], dir: &Path) -> Vec<serde_json::Value
                 let pss = pss_kib(vm.pid);
                 let cpu = proc_cpu_ns(vm.pid) - cpu0;
                 done.wait();
-                (lat, pss_mark, pss, cpu, vm.start_ms, vm.mark_ms)
+                (lat, pss_mark, pss, cpu, vm.start_ms, vm.mark_ms, reinits)
             })
         })
         .collect();
@@ -816,6 +827,7 @@ fn pool(k: usize, n: usize, names: &[&str], dir: &Path) -> Vec<serde_json::Value
         "host_cpu_us_per_req": me as f64 / 1000.0 / (k * n) as f64,
         "cpu_us_per_req": (fc_cpu + me) as f64 / 1000.0 / (k * n) as f64,
         "start_ms_med": median(&start_ms),
+        "reinit_vcpus": res.iter().map(|r| r.6).sum::<u64>(),
     });
     println!("{line}");
     vec![line]
