@@ -54,9 +54,25 @@ pub(crate) fn copy_file_range(
     off_out: &mut libc::loff_t,
     len: usize,
 ) -> SysResult<usize> {
+    // Made as a raw system call, not through libc's `copy_file_range`. In
+    // the static musl release build that call ended up as a reference to
+    // an undefined weak symbol (std uses `copy_file_range` as a weak
+    // symbol), which the linker resolved by replacing the call with a
+    // `nop`: the "result" was whatever was in the return register, the
+    // source descriptor, taken as a byte count.
     // SAFETY: the offsets are valid for reads and writes; the result is
     // checked.
-    let n = unsafe { libc::copy_file_range(fd_in, off_in, fd_out, off_out, len, 0) };
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_copy_file_range,
+            fd_in,
+            std::ptr::from_mut(off_in),
+            fd_out,
+            std::ptr::from_mut(off_out),
+            len,
+            0u32,
+        )
+    };
     usize::try_from(n).map_err(|_| errno())
 }
 
