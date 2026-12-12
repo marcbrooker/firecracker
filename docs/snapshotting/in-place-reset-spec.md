@@ -130,41 +130,96 @@ host.
 
 ## Checks
 
-| Property | Checked by | Gaps | | --- | --- | --- | | R1 | Integration:
-`test_reset_restores_all_memory` (all guest memory equals the mark's after each
-reset, plain and hot pages, host and guest writes); pytest
-`test_reset_restores_guest_state` (tmpfs, drive, clock). Kani:
-`verify_reset_slot`, `verify_reset_slot_hot`, `verify_put_back`, `verify_run`,
-`verify_capture_slot`, `verify_refetch`, `verify_force_tlb_flush`. | vCPU
-registers, GIC and device state are not compared with a restore at the mark. A
-whole-machine check against a real restore is the next step. | | R2 | Kani:
-`verify_runs`, `verify_prepare_write`, `verify_mark`, `verify_dirty_runs`,
-`verify_clear`, `verify_zero_range`, `verify_copy_range`, `verify_split_parts`,
-`verify_split_complete`. Integration: `test_drive_overlay_through_device`,
-`test_drive_overlay_differential` (300 seeded sequences against a disk model,
-both engines). Fuzz: `overlay`. Pytest: host file unchanged while marked, guest
-reads the mark after reset. | Kani bounds are small (up to 3 chunks, 2 words);
-loop contracts could lift them. | | R3 | Integration:
-`test_drive_reset_with_read_in_flight`; differential test (resets with a read in
-flight). Pytest: `test_reset_does_not_hang_guest`. Unit: GIC clear regression
-test. | Network frames dropped: unit tests only. | | R4 | Kani:
-`verify_write_out_to`. Integration: write-out compared with the model. Pytest:
-`test_reset_snapshot_drive_outputs` (refusal, written-out file, restored guest,
-mark survives). | | | R5 | Unit: vsock `drop_connections` and `reset_to_state`.
-Pytest: `test_reset_vsock` (both directions, held connection closed). | | | R6 |
-Pytest: `test_reset_does_not_hang_guest` (40 resets with timers and console
-busy). Unit: GIC active-bit test. Scratch hang probe (0 of 40 hung). | The timer
-re-init path depends on timing; it is not forced in a test. | | R7 |
-Integration: `test_reset_preconditions` (including a refused mark keeping the
-earlier one), `test_drive_reset_needs_mark`. Pytest: `test_reset_refusals`,
-`test_reset_needs_dirty_tracking`. | Failures part way through a mark or reset
-are not injected. | | R8 | Kani: every harness above runs with Kani's pointer
-and arithmetic checks, through `utils::sys` stubs that model the kernel. ASan:
-`src/vmm/tests/reset.rs` under `test_sanitizers.py`. | Kani checks the code's
-own logic against modelled system calls, not the kernel. | | R9 | Benchmarks in
-`README-FORK.md`. | No regression test. | | A1, A2, A7–A8 | Enforced or
-documented; A1, A2 by R7's checks. | A3–A6 are trusted. | | A9 | Pytest suite
-runs the jailed release binary with its filter. | |
+### R1
+
+- Pytest `test_reset_equals_snapshot_at_mark`: a Full snapshot taken after each
+  reset equals one taken at the mark, in all of guest memory, the written-out
+  drive, and every field of the microVM state (vCPU registers, GIC, devices),
+  except the timer counters (checked to have gone back) and the vsock host port
+  counter (R5). Both engines, hot pages on and off; between resets the guest
+  moves its interrupts to another vCPU and uses the network, vsock and the
+  drive. It fails when the core registers, the GIC or a block queue are left
+  unrestored.
+- Integration: `test_reset_restores_all_memory` (all of guest memory, under
+  ASan).
+- Pytest: `test_reset_restores_guest_state` (tmpfs, drive, clock).
+- Kani: `verify_reset_slot`, `verify_reset_slot_hot`, `verify_put_back`,
+  `verify_run`, `verify_capture_slot`, `verify_refetch`, `verify_keep_copy`,
+  `verify_force_tlb_flush`.
+- **Gaps**: a snapshot holds what Firecracker saves, so state outside it
+  (KVM-internal state such as a timer interrupt's active bit, and the excepted
+  devices) is checked only through its effects (R6).
+
+### R2
+
+- Kani: `verify_runs`, `verify_prepare_write`, `verify_mark`,
+  `verify_dirty_runs`, `verify_clear`, `verify_zero_range`, `verify_copy_range`,
+  `verify_split_parts`, `verify_split_complete`.
+- Integration: `test_drive_overlay_through_device`,
+  `test_drive_overlay_differential` (300 seeded sequences against a model of the
+  disk, both engines).
+- Fuzz: `overlay`.
+- Pytest: the host file is unchanged while marked; the guest reads the mark's
+  contents after each reset; the written-out drive matches.
+- **Gaps**: Kani's bounds are small (up to 3 chunks, 2 bitmap words); loop
+  contracts could lift them.
+
+### R3
+
+- Integration: `test_drive_reset_with_read_in_flight`; the differential test's
+  resets with a read in flight.
+- Pytest: `test_reset_does_not_hang_guest`.
+- Unit: the GIC clear regression test.
+- **Gaps**: dropped network frames are covered by unit tests only, which need
+  root for a tap device.
+
+### R4
+
+- Kani: `verify_write_out_to`.
+- Integration: the written-out drive compared with the model.
+- Pytest: `test_reset_snapshot_drive_outputs` (the refusal, the written-out
+  file, the restored guest, the mark surviving);
+  `test_reset_equals_snapshot_at_mark`.
+
+### R5
+
+- Unit: vsock `drop_connections` and `reset_to_state`.
+- Pytest: `test_reset_vsock` (both directions; a held connection closed).
+
+### R6
+
+- Pytest: `test_reset_does_not_hang_guest` (40 resets with timers and console
+  busy).
+- Unit: the GIC active-bit test.
+- **Gaps**: the vCPU re-init path depends on timing and is not forced in a test.
+
+### R7
+
+- Integration: `test_reset_preconditions` (including a refused mark keeping the
+  earlier one), `test_drive_reset_needs_mark`.
+- Pytest: `test_reset_refusals`; `test_reset_needs_dirty_tracking` (the guest's
+  writes reach the backing file after a refused mark).
+- **Gaps**: failures part way through a mark or a reset are not injected.
+
+### R8
+
+- Kani: every harness above, with Kani's pointer and arithmetic checks, through
+  `utils::sys` stubs that model the kernel.
+- ASan: `src/vmm/tests/reset.rs` under `test_sanitizers.py`.
+- **Gaps**: Kani checks the code against modelled system calls, not the kernel
+  itself.
+
+### R9
+
+- Benchmarks in `README-FORK.md`.
+- **Gaps**: no regression test.
+
+### Assumptions
+
+- A1, A2 and A7 (what the mark copies from) are enforced or documented; R7's
+  checks cover A1 and A2.
+- A9: the pytest suite runs the jailed release binary with its filter.
+- **Gaps**: A3 to A6 and A8 are trusted.
 
 ## Bugs these checks found
 

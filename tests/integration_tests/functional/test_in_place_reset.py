@@ -8,6 +8,7 @@ cannot survive one: these tests close it before marking and before every
 reset, and connect again afterwards.
 """
 
+import difflib
 import hashlib
 import os
 import platform
@@ -18,11 +19,13 @@ from pathlib import Path
 
 import pytest
 
+from framework import utils
 from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_pci
 from framework.microvm import Snapshot, SnapshotType
 from framework.utils_vsock import make_host_port_path, vsock_connect_to_guest
 from framework.utils_wait import start_guest_process
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
+from host_tools.cargo_build import get_binary
 
 pytestmark = [
     pytest.mark.skipif(
@@ -362,6 +365,159 @@ def test_reset_does_not_hang_guest(uvm, hot_pages):
         # `reset` reconnects over SSH; a hung guest fails there.
         uvm.ssh.check_output("true", timeout=10)
     print(f"vCPUs re-initialized over 40 resets: {reinit}")
+
+
+# KVM's virtual and physical counters, as vCPU register IDs: (3, 3, 14, 3, 2)
+# and (3, 3, 14, 0, 1). They keep counting while the microVM is paused, so
+# two snapshots taken at different times differ in them.
+COUNTER_REGS = ("0x603000000013df1a", "0x603000000013df01")
+
+
+def snap(vm, name):
+    """A Full snapshot of the paused `vm`, its data drive written out.
+    Returns the snapshot's directory in the jail."""
+    root = Path(vm.chroot())
+    vm.api.snapshot_create.put(
+        snapshot_type="Full",
+        snapshot_path=f"/{name}.vmstate",
+        mem_file_path=f"/{name}.mem",
+        drive_outputs=[{"drive_id": "data", "path": f"/{name}.data"}],
+    )
+    return root / name
+
+
+def vmstate_lines(path):
+    """The snapshot's microVM state as snapshot-editor prints it, split into
+    the counter registers' values and everything else."""
+    out = utils.check_output(
+        f"{get_binary('snapshot-editor')} info-vmstate vm-state"
+        f" --vmstate-path {path}.vmstate"
+    ).stdout
+    rest, counters = [], []
+    for line in out.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] in COUNTER_REGS:
+            counters.append(int(words[1], 16))
+            line = f"{words[0]} <counter>"
+        elif "disk_path:" in line:
+            # The drive written out with the snapshot, whose name differs.
+            line = "disk_path: <data>"
+        elif "local_port_last:" in line:
+            # Host-side vsock port numbers keep counting across resets, so
+            # none is reused (in-place-reset-spec.md, R5).
+            line = "local_port_last: <port>"
+        rest.append(line)
+    return rest, counters
+
+
+def same_file(a, b, chunk=1 << 20):
+    """Whether two files hold the same bytes; or the first differing offset."""
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        offset = 0
+        while True:
+            x, y = fa.read(chunk), fb.read(chunk)
+            if x != y:
+                for i, (p, q) in enumerate(zip(x, y)):
+                    if p != q:
+                        return offset + i
+                return offset + min(len(x), len(y))
+            if not x:
+                return True
+            offset += len(x)
+
+
+def drop_snapshot(base):
+    """Delete a snapshot's three files."""
+    for suffix in (".vmstate", ".mem", ".data"):
+        Path(f"{base}{suffix}").unlink()
+
+
+@NO_PCI
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pytest.mark.parametrize("io_engine", ["Sync", "Async"])
+@pytest.mark.parametrize("hot_pages", [False, True])
+def test_reset_equals_snapshot_at_mark(uvm, data_drive, io_engine, hot_pages):
+    """
+    A reset puts back everything a snapshot records: a Full snapshot taken
+    right after each reset equals one taken at the mark, byte for byte in
+    guest memory and the written-out drive, and field for field in the
+    microVM state (every vCPU register, the interrupt controller, every
+    device), except the counters, which keep running while paused, and the
+    vsock device's host-side port counter, which a reset does not rewind.
+
+    Between resets the guest writes memory, files and the drive, moves its
+    interrupts to another vCPU, exchanges network traffic, serves a vsock
+    connection, and runs for at least three seconds, so a counter the reset
+    left alone would show.
+    """
+    spawn(uvm)
+    uvm.basic_config(vcpu_count=2, mem_size_mib=256, track_dirty_pages=True)
+    uvm.add_net_iface()
+    uvm.add_drive(
+        "data",
+        data_drive,
+        is_read_only=False,
+        cache_type="Writeback",
+        io_engine=io_engine,
+    )
+    uvm.api.vsock.put(vsock_id="vsock0", guest_cid=3, uds_path="/v.sock")
+    uvm.start()
+    uds = str(Path(uvm.chroot()) / "v.sock")
+    host_ip = uvm.iface["eth0"]["iface"].host_ip
+    start_guest_process(
+        uvm,
+        "socat -d -d VSOCK-LISTEN:6000,backlog=16,reuseaddr,fork EXEC:/bin/cat",
+        "listening on",
+    )
+    uvm.ssh.check_output("mount -t tmpfs tmpfs /tmp; echo marked > /tmp/reset-test")
+
+    disconnect(uvm)
+    uvm.pause()
+    uvm.api.snapshot_reset_mark.put(hot_pages=hot_pages)
+    at_mark = snap(uvm, "mark")
+    mark_state, mark_counters = vmstate_lines(at_mark)
+    uvm.resume()
+    connect(uvm)
+
+    ran = None
+    for cycle in range(3):
+        change_guest(uvm, cycle, discard=False)
+        # Route every interrupt that can move to vCPU 1, which changes the
+        # interrupt controller's routing registers.
+        uvm.ssh.check_output(
+            "for f in /proc/irq/*/smp_affinity_list; do"
+            " echo 1 > $f 2>/dev/null; done; true"
+        )
+        uvm.ssh.check_output(f"ping -c 3 -i 0.2 {host_ip} >/dev/null; sleep 3")
+        with vsock_connect_to_guest(uds, 6000) as sock:
+            sock.settimeout(5)
+            sock.sendall(b"ping")
+            assert sock.recv(4) == b"ping"
+
+        disconnect(uvm)
+        uvm.pause()
+        if cycle == 0:
+            # How far the counters move while the guest runs a cycle.
+            before = snap(uvm, "before")
+            _, ran = vmstate_lines(before)
+            drop_snapshot(before)
+        uvm.api.snapshot_reset.put()
+        after = snap(uvm, f"reset{cycle}")
+        state, counters = vmstate_lines(after)
+
+        assert state == mark_state, "\n".join(
+            difflib.unified_diff(mark_state, state, "mark", f"reset {cycle}", n=2)
+        )
+        assert same_file(f"{at_mark}.mem", f"{after}.mem") is True
+        assert same_file(f"{at_mark}.data", f"{after}.data") is True
+        # The counters went back to the mark: the snapshot after the reset
+        # is far closer to the mark's than the guest's cycle moved them.
+        assert ran and len(counters) == len(mark_counters) == len(ran)
+        for m, c, r in zip(mark_counters, counters, ran):
+            assert abs(c - m) < (r - m) / 2, (hex(m), hex(c), hex(r))
+        drop_snapshot(after)
+        uvm.resume()
+        connect(uvm)
 
 
 @NO_PCI

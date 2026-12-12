@@ -221,5 +221,9 @@ virtio-block drive on the MMIO transport.
 - `src/vmm/fuzz` has the `overlay` fuzz target, the same differential test
   driven by libFuzzer ([fuzzing](../fuzzing.md)).
 - `tests/integration_tests/functional/test_in_place_reset.py` checks booted
-  guests: their files, drive and clock after each reset, `drive_outputs`
+  guests: a snapshot after each reset equals one taken at the mark (memory,
+  drive, and every vCPU, interrupt controller and device field but the
+  counters), their files, drive and clock after each reset, `drive_outputs`
   snapshots and restores, vsock, and that repeated resets never hang the guest.
+- [in-place-reset-spec.md](in-place-reset-spec.md) lists what a reset promises
+  and which of these checks each promise.
