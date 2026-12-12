@@ -110,6 +110,10 @@ pub struct VmCommon {
     /// reading the log no longer clears it or write-protects pages again;
     /// `clear_dirty_log` does, for the pages chosen.
     pub manual_dirty_log: AtomicBool,
+    /// Exit codes of vCPUs whose `Exited` reply a fan-out read (as a stale
+    /// or unexpected reply) before the exit event was handled. The exit
+    /// handler reads these together with the replies still queued.
+    pub exited_codes: Mutex<Vec<crate::FcExitCode>>,
     /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
     /// to exercise partial-failure handling. 0 means never fail.
     #[cfg(test)]
@@ -240,6 +244,7 @@ impl KvmVm {
             dirty_since_mark: Mutex::new(None),
             dirty_base: Mutex::new(None),
             manual_dirty_log: AtomicBool::new(false),
+            exited_codes: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
         })
@@ -336,39 +341,64 @@ impl KvmVm {
     /// Drops replies a vCPU left in its channel (an answer that arrived after
     /// `RECV_TIMEOUT_SEC`, or one nobody read), so that they are not taken as the
     /// answers to the next fan-out. Called before every fan-out of this file.
-    fn discard_stale_responses(handles: &[crate::vstate::vcpu::VcpuHandle]) {
+    /// An `Exited` reply is kept in `exited_codes` for the exit handler.
+    fn discard_stale_responses(&self, handles: &[crate::vstate::vcpu::VcpuHandle]) {
         for (idx, handle) in handles.iter().enumerate() {
             for stale in handle.response_receiver().try_iter() {
+                self.keep_exit_code(&stale);
                 crate::logger::warn!("Dropping stale response from vCPU {}: {:?}", idx, stale);
             }
         }
     }
 
     /// Waits for one reply from every vCPU, always reading all of them (even after
-    /// a mismatch), so that no reply is left queued for the next command.
+    /// a mismatch), so that no reply is left queued for the next command. An
+    /// `Exited` reply is kept in `exited_codes` for the exit handler.
     fn collect_responses(
+        &self,
         handles: &[crate::vstate::vcpu::VcpuHandle],
     ) -> Vec<Result<crate::VcpuResponse, std::sync::mpsc::RecvTimeoutError>> {
         handles
             .iter()
             .map(|handle| {
-                handle
+                let response = handle
                     .response_receiver()
-                    .recv_timeout(crate::RECV_TIMEOUT_SEC)
+                    .recv_timeout(crate::RECV_TIMEOUT_SEC);
+                if let Ok(response) = &response {
+                    self.keep_exit_code(response);
+                }
+                response
             })
             .collect()
+    }
+
+    fn keep_exit_code(&self, response: &crate::VcpuResponse) {
+        if let crate::VcpuResponse::Exited(code) = response {
+            self.common
+                .exited_codes
+                .lock()
+                .expect("Poisoned lock")
+                .push(*code);
+        }
+    }
+
+    /// Takes the exit codes kept by `discard_stale_responses` and
+    /// `collect_responses`.
+    pub fn take_exited_codes(&self) -> Vec<crate::FcExitCode> {
+        std::mem::take(&mut *self.common.exited_codes.lock().expect("Poisoned lock"))
     }
 
     /// Sends a pause event to all vCPUs and waits for acknowledgement.
     pub fn pause_vcpus(&self) -> Result<(), crate::VmmError> {
         let mut handles = self.vcpus_handles();
-        Self::discard_stale_responses(&handles);
+        self.discard_stale_responses(&handles);
         handles
             .iter_mut()
             .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Pause))
             .map_err(|_| crate::VmmError::VcpuMessage)?;
 
-        if Self::collect_responses(&handles)
+        if self
+            .collect_responses(&handles)
             .iter()
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Paused)))
         {
@@ -380,13 +410,14 @@ impl KvmVm {
     /// Sends a resume event to all vCPUs and waits for acknowledgement.
     pub fn resume_vcpus(&self) -> Result<(), crate::VmmError> {
         let mut handles = self.vcpus_handles();
-        Self::discard_stale_responses(&handles);
+        self.discard_stale_responses(&handles);
         handles
             .iter_mut()
             .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Resume))
             .map_err(|_| crate::VmmError::VcpuMessage)?;
 
-        if Self::collect_responses(&handles)
+        if self
+            .collect_responses(&handles)
             .iter()
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Resumed)))
         {
@@ -405,7 +436,7 @@ impl KvmVm {
         if handles.len() != states.len() || reinit.len() != states.len() {
             return Err(crate::VmmError::VcpuMessage);
         }
-        Self::discard_stale_responses(&handles);
+        self.discard_stale_responses(&handles);
         for ((handle, state), reinit) in handles.iter_mut().zip(states).zip(reinit) {
             handle
                 .send_event(crate::VcpuEvent::ResetState(state.clone(), *reinit))
@@ -413,7 +444,7 @@ impl KvmVm {
         }
         // Report the first failure, after every vCPU's reply has been read.
         let mut result = Ok(());
-        for response in Self::collect_responses(&handles) {
+        for response in self.collect_responses(&handles) {
             match response {
                 Ok(crate::VcpuResponse::StateReset) => (),
                 other if result.is_ok() => {
@@ -1149,6 +1180,22 @@ pub(crate) mod tests {
             self.check("sync")?;
             self.file.sync_all()
         }
+    }
+
+    #[test]
+    fn test_fan_out_keeps_exit_codes() {
+        // An `Exited` reply read by a vCPU fan-out is kept for the exit
+        // handler; other replies are not.
+        let vm = setup_vm();
+        vm.keep_exit_code(&crate::VcpuResponse::Paused);
+        vm.keep_exit_code(&crate::VcpuResponse::Exited(
+            crate::FcExitCode::GenericError,
+        ));
+        assert_eq!(
+            vm.take_exited_codes(),
+            vec![crate::FcExitCode::GenericError]
+        );
+        assert!(vm.take_exited_codes().is_empty());
     }
 
     #[test]

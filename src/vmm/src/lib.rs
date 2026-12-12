@@ -981,6 +981,14 @@ impl MutEventSubscriber for Vmm {
                     let _ = kvm_vm.vcpus_exit_evt().read();
 
                     let exit_code = 'exit_code: {
+                        // Exit codes a vCPU fan-out read before this event.
+                        if let Some(status) = kvm_vm
+                            .take_exited_codes()
+                            .into_iter()
+                            .find(|status| *status != FcExitCode::Ok)
+                        {
+                            break 'exit_code status;
+                        }
                         // Query each vcpu for their exit_code.
                         let handles = kvm_vm.vcpus_handles();
                         for handle in handles.iter() {
