@@ -633,13 +633,16 @@ impl Vmm {
 #[cfg(kani)]
 #[allow(dead_code)] // Avoid warning when using stubs.
 mod verification {
-    use super::pristine::verification::{any_memory, any_pristine, page_size, refetch_model, word};
+    use super::pristine::verification::{
+        any_memory, any_pristine, page_size, refetch_model, run_model, word,
+    };
     use super::*;
     use crate::utils::sys;
 
     /// `refetch_err` without formatting the error, which CBMC cannot do in
     /// reasonable time.
     fn refetch_err_stub(_e: std::io::Error) -> VmmError {
+        std::mem::forget(_e);
         VmmError::Reset(String::new())
     }
 
@@ -675,7 +678,8 @@ mod verification {
     #[kani::proof]
     #[kani::stub(refetch_err, refetch_err_stub)]
     #[kani::stub(Pristine::refetch, refetch_model)]
-    #[kani::unwind(5)]
+    #[kani::stub(Pristine::run, run_model)]
+    #[kani::unwind(3)]
     #[kani::stub(crate::arch::host_page_size, page_size)]
     #[kani::stub(sys::madvise_dontneed, sys::stubs::madvise_dontneed)]
     #[kani::stub(sys::munmap, sys::stubs::munmap)]
@@ -683,7 +687,7 @@ mod verification {
         const N: usize = 2;
         let mut src = any_pristine(N);
         let first: usize = kani::any_where(|f| *f < N);
-        let npages: usize = kani::any_where(|n| *n >= 1 && first + *n <= N);
+        let npages: usize = kani::any_where(|n| *n >= 1 && *n <= N - first);
         // Always `N` pages: memory of a symbolic length makes CBMC's problem
         // far too large. The slot is the first `npages`.
         let mut mem = any_memory(N);
@@ -718,6 +722,8 @@ mod verification {
         }
         kani::cover!(res.is_ok() && stats.refetched > 0, "refetches");
         kani::cover!(res.is_ok() && stats.pages > 1, "puts back a run");
+        // Dropping a `VmmError` is too large for CBMC.
+        std::mem::forget(res);
     }
 
     /// The hot-set reset of one slot writes only the slot, leaves every
@@ -727,7 +733,8 @@ mod verification {
     #[kani::proof]
     #[kani::stub(refetch_err, refetch_err_stub)]
     #[kani::stub(Pristine::refetch, refetch_model)]
-    #[kani::unwind(5)]
+    #[kani::stub(Pristine::run, run_model)]
+    #[kani::unwind(9)]
     #[kani::stub(crate::arch::host_page_size, page_size)]
     #[kani::stub(sys::madvise_dontneed, sys::stubs::madvise_dontneed)]
     #[kani::stub(sys::munmap, sys::stubs::munmap)]
@@ -735,7 +742,7 @@ mod verification {
         const N: usize = 2;
         let mut src = any_pristine(N);
         let first: usize = kani::any_where(|f| *f < N);
-        let npages: usize = kani::any_where(|n| *n >= 1 && first + *n <= N);
+        let npages: usize = kani::any_where(|n| *n >= 1 && *n <= N - first);
         // Always `N` pages: memory of a symbolic length makes CBMC's problem
         // far too large. The slot is the first `npages`.
         let mut mem = any_memory(N);
@@ -785,6 +792,8 @@ mod verification {
         );
         kani::cover!(res.is_ok() && log[0] != 0, "protects a cold page");
         kani::cover!(res.is_ok() && stats.refetched > 0, "refetches");
+        // Dropping a `VmmError` is too large for CBMC.
+        std::mem::forget(res);
     }
 
     /// If the guest wrote anything, some clear write-protects a page, which

@@ -249,8 +249,15 @@ impl Overlay {
 
     /// The dirty byte ranges of the whole drive: (offset, length).
     pub fn dirty_runs(&self) -> Vec<(u64, u64)> {
-        let mut runs: Vec<(u64, u64)> = Vec::new();
-        // The run being extended, pushed once a chunk does not continue it.
+        let mut runs = Vec::new();
+        self.for_each_dirty_run(|start, len| runs.push((start, len)));
+        runs
+    }
+
+    /// Call `f` with each dirty byte range of the drive, in order, adjacent
+    /// chunks merged: (offset, length).
+    fn for_each_dirty_run(&self, mut f: impl FnMut(u64, u64)) {
+        // The run being extended, passed on once a chunk does not continue it.
         let mut open: Option<(u64, u64)> = None;
         for w in sorted_unique(&self.touched) {
             let mut bits = self.dirty[w];
@@ -261,16 +268,17 @@ impl Overlay {
                 let len = CHUNK.min(self.size - start);
                 open = match open {
                     Some((s, l)) if s + l == start => Some((s, l + len)),
-                    Some(run) => {
-                        runs.push(run);
+                    Some((s, l)) => {
+                        f(s, l);
                         Some((start, len))
                     }
                     None => Some((start, len)),
                 };
             }
         }
-        runs.extend(open);
-        runs
+        if let Some((s, l)) = open {
+            f(s, l);
+        }
     }
 
     /// Copy chunk `chunk` from `base` into the overlay and mark it.
@@ -706,32 +714,36 @@ pub(crate) mod verification {
         }
     }
 
-    /// `dirty_runs` lists exactly the dirty chunks, merged into runs, in
-    /// order and within the drive, whatever order `touched` lists words in
-    /// and however often.
+    /// The dirty runs are exactly the dirty chunks, merged into runs that
+    /// do not touch, in order and within the drive, whatever order
+    /// `touched` lists words in and however often. Checked on each run as
+    /// it is produced: a vector of them makes CBMC's problem far too large.
     #[kani::proof]
     #[kani::stub(sorted_unique, sorted_unique_model)]
     #[kani::unwind(5)]
     fn verify_dirty_runs() {
         let ov = any_two_words();
-        let runs = ov.dirty_runs();
-        let mut end = 0;
-        for &(start, len) in &runs {
-            assert!(start >= end && start.is_multiple_of(CHUNK));
-            assert!(len > 0 && start + len <= ov.size);
-            end = start + len;
-        }
         let chunk: u64 = kani::any_where(|c| *c < ov.size.div_ceil(CHUNK));
-        let listed = runs
-            .iter()
-            .any(|&(start, len)| start <= chunk * CHUNK && chunk * CHUNK < start + len);
+        let (mut end, mut n, mut listed, mut last_short) = (None::<u64>, 0, false, false);
+        let mut total = 0;
+        ov.for_each_dirty_run(|start, len| {
+            // In order, not touching the previous run (it would have been
+            // merged), starting on a chunk.
+            assert!(end.is_none_or(|e| start > e));
+            assert!(start.is_multiple_of(CHUNK));
+            assert!(len > 0 && start + len <= ov.size);
+            // Whole chunks, but for the drive's short last one.
+            assert!(len.is_multiple_of(CHUNK) || start + len == ov.size);
+            listed |= start <= chunk * CHUNK && chunk * CHUNK < start + len;
+            last_short |= start + len == ov.size;
+            end = Some(start + len);
+            n += 1;
+            total += len;
+        });
         assert_eq!(ov.is_dirty(chunk), listed);
-        kani::cover!(runs.len() == 2, "two runs");
-        kani::cover!(
-            runs.len() == 1 && runs[0].1 == 2 * CHUNK,
-            "merges across words"
-        );
-        kani::cover!(runs.iter().any(|r| r.0 + r.1 == ov.size), "short last chunk");
+        kani::cover!(n == 2, "two runs");
+        kani::cover!(n == 1 && total == 2 * CHUNK, "merges two chunks");
+        kani::cover!(last_short, "short last chunk");
         std::mem::forget(ov);
     }
 
