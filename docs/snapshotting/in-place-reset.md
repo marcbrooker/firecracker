@@ -26,8 +26,8 @@ Both requests need the microVM to be paused, except a reset with
   paused. A reset refused before it changes anything (a drive or device is not
   as the mark left it) changes nothing. One that fails part way leaves the
   microVM partly reset: resuming it is refused until a reset succeeds or the
-  microVM is marked again. A mark that fails after its checks leaves no mark
-  and no overlay.
+  microVM is marked again. A mark that fails after its checks leaves no mark and
+  no overlay.
 - While a drive is marked, `PATCH /drives/{id}` with a new `path_on_host` is
   refused.
 
@@ -159,10 +159,10 @@ it grows to the most the guest wrote in one cycle and stays there.
 - A write that covers only part of a chunk not yet in the overlay first copies
   that chunk from the backing file. Linux guests write in 4 KiB blocks, so this
   is rare.
-- The Async engine marks the chunks of a write when it completes
-  successfully, so a failed write leaves them reading the backing file. (A
-  failed whole-chunk write racing a partial write to the same chunk can still
-  leave the rest of the chunk unwritten.)
+- The Async engine marks the chunks of a write when it completes successfully,
+  so a failed write leaves them reading the backing file. (A failed whole-chunk
+  write racing a partial write to the same chunk can still leave the rest of the
+  chunk unwritten.)
 - A discard punches a hole in the overlay (or writes zeros where holes cannot be
   punched); the backing file is untouched.
 - A flush syncs the overlay. If Firecracker stops while marked, the backing file

@@ -78,9 +78,14 @@ without a mark, or on a running microVM without `resume_vm`. A request refused
 for one of these reasons changes nothing; in particular a refused mark keeps an
 earlier one.
 
-A mark that fails after these checks (a system call failing) leaves no mark. A
-reset that fails part way leaves the microVM paused, partly reset: it must be
-marked or reset again, or discarded, not resumed.
+A reset is also refused, changing nothing, when a drive or device is not as the
+mark left it: a writable drive not marked or without its overlay, a backing file
+other than the marked one, a device the guest reset since the mark. While a
+drive is marked, a new `path_on_host` for it is refused.
+
+A mark that fails after these checks (a system call failing) leaves no mark and
+no overlay. A reset that fails part way leaves the microVM paused, partly reset:
+it must be marked or reset again, or discarded; resuming it is refused.
 
 ### R8. Memory safety
 
@@ -200,7 +205,12 @@ host.
   earlier one), `test_drive_reset_needs_mark`.
 - Pytest: `test_reset_refusals`; `test_reset_needs_dirty_tracking` (the guest's
   writes reach the backing file after a refused mark).
-- **Gaps**: failures part way through a mark or a reset are not injected.
+- Unit (`reset::tests`, failures injected part way): a failed mark leaves no
+  overlay and no mark; a refused reset changes nothing; `Resume` is refused
+  after a failed reset; a marked drive's new path is refused; a snapshot is
+  refused while a drive without a mark has unsaved overlay bytes. Integration:
+  `test_reset_retry_after_failed_reset`.
+- **Gaps**: not every system call of a mark or a reset has an injected failure.
 
 ### R8
 
@@ -249,5 +259,5 @@ host.
 - Earlier, before these checks: a GIC interrupt left active by the reset, and an
   arch timer interrupt left active (R6; random stress).
 - An Unveil run (Lean models, model checking, a failing test per finding) found
-  further defects, not yet fixed; see
+  further defects, all but one now fixed; see
   [in-place-reset-unveil.md](in-place-reset-unveil.md).
