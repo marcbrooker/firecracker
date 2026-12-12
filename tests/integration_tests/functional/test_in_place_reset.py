@@ -385,12 +385,23 @@ def test_reset_refusals(uvm):
 
 @NO_PCI
 @pin_guest_kernel(GUEST_KERNEL_DEFAULT)
-def test_reset_needs_dirty_tracking(uvm):
-    """Marking needs dirty page tracking."""
+def test_reset_needs_dirty_tracking(uvm, data_drive):
+    """
+    Marking needs dirty page tracking, and a refused mark leaves the
+    drives alone: the guest's writes still reach the backing file.
+    """
     spawn(uvm)
     uvm.basic_config(vcpu_count=1, mem_size_mib=256)
     uvm.add_net_iface()
+    uvm.add_drive("data", data_drive, is_read_only=False, cache_type="Writeback")
     uvm.start()
+    host_file = Path(uvm.chroot()) / data_drive.name
+    before = file_md5(host_file)
+    disconnect(uvm)
     uvm.pause()
     with pytest.raises(RuntimeError, match="dirty page tracking"):
         uvm.api.snapshot_reset_mark.put()
+    uvm.resume()
+    connect(uvm)
+    change_guest(uvm, 0, discard=False)
+    assert file_md5(host_file) == guest_md5(uvm) != before

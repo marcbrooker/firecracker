@@ -257,6 +257,10 @@ mod microvm {
         act(&vmm, VmmAction::Resume).unwrap();
         act(&vmm, VmmAction::ResetToMark(ResetParams::default())).unwrap_err();
         assert_eq!(state(&vmm), VmState::Running);
+        // A refused mark keeps the earlier one.
+        act(&vmm, VmmAction::MarkResetPoint(MarkParams::default())).unwrap_err();
+        act(&vmm, VmmAction::Pause).unwrap();
+        act(&vmm, VmmAction::ResetToMark(ResetParams::default())).unwrap();
         vmm.lock().unwrap().stop(FcExitCode::Ok);
 
         let (vmm, _evmgr) = default_vmm(None);

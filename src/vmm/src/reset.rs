@@ -462,6 +462,17 @@ impl Vmm {
             return Err(err("the VM must be paused"));
         }
         self.device_manager.check_resettable().map_err(err)?;
+        // Every check before anything changes, so a refused mark leaves the
+        // microVM as it was (drives not yet overlaid, an earlier mark kept).
+        let kvm_vm = kvm_vm(self)?.clone();
+        if !kvm_vm.tracks_dirty_pages() {
+            return Err(err(
+                "in-place reset needs dirty page tracking (track_dirty_pages)",
+            ));
+        }
+        if params.hot_pages {
+            kvm_vm.enable_manual_dirty_log()?;
+        }
         self.reset_point = None;
 
         let vm_info = VmInfo::from(&*self);
@@ -484,15 +495,6 @@ impl Vmm {
             })
             .map_err(err)?;
 
-        let kvm_vm = kvm_vm(self)?.clone();
-        if !kvm_vm.tracks_dirty_pages() {
-            return Err(err(
-                "in-place reset needs dirty page tracking (track_dirty_pages)",
-            ));
-        }
-        if params.hot_pages {
-            kvm_vm.enable_manual_dirty_log()?;
-        }
         let uffd = match (kvm_vm.common.uffd.is_some(), params.uffd_refetch) {
             (false, _) => UffdMode::None,
             (true, false) => UffdMode::CopyAll,
