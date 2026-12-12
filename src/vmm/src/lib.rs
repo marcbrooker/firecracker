@@ -11,6 +11,8 @@
 #![warn(missing_docs)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 #![allow(clippy::blanket_clippy_restriction_lints)]
+// Kani loop contracts are attributes on loop expressions.
+#![cfg_attr(kani, feature(stmt_expr_attributes, proc_macro_hygiene))]
 
 /// Implements platform specific functionality.
 /// Supported platforms: x86_64 and aarch64.

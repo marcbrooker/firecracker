@@ -95,8 +95,15 @@ pub(crate) fn pwrite(fd: RawFd, buf: &[u8], offset: u64) -> SysResult<usize> {
 /// Fill `buf` from `offset`, retrying short reads and `EINTR`.
 pub(crate) fn pread_exact(fd: RawFd, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     let mut done = 0;
+    // Each call's result, declared out of the loop so that its loop
+    // contract (Kani) can name everything the loop writes.
+    #[allow(unused_assignments)]
+    let mut res: SysResult<usize> = Ok(0);
+    #[cfg_attr(kani, kani::loop_invariant(done <= buf.len()))]
+    #[cfg_attr(kani, kani::loop_modifies(&done, &res, &stubs::EINTR_LEFT, std::ptr::slice_from_raw_parts(buf.as_ptr(), buf.len())))]
     while done < buf.len() {
-        match pread(fd, &mut buf[done..], offset + done as u64) {
+        res = pread(fd, &mut buf[done..], offset + done as u64);
+        match res {
             Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => done += n,
             Err(libc::EINTR) => {}
@@ -109,8 +116,14 @@ pub(crate) fn pread_exact(fd: RawFd, buf: &mut [u8], offset: u64) -> std::io::Re
 /// Write all of `buf` at `offset`, retrying short writes and `EINTR`.
 pub(crate) fn pwrite_all(fd: RawFd, buf: &[u8], offset: u64) -> std::io::Result<()> {
     let mut done = 0;
+    // As in `pread_exact`.
+    #[allow(unused_assignments)]
+    let mut res: SysResult<usize> = Ok(0);
+    #[cfg_attr(kani, kani::loop_invariant(done <= buf.len()))]
+    #[cfg_attr(kani, kani::loop_modifies(&done, &res, &stubs::EINTR_LEFT))]
     while done < buf.len() {
-        match pwrite(fd, &buf[done..], offset + done as u64) {
+        res = pwrite(fd, &buf[done..], offset + done as u64);
+        match res {
             Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
             Ok(n) => done += n,
             Err(libc::EINTR) => {}
@@ -288,21 +301,27 @@ pub(crate) mod stubs {
     pub(crate) unsafe fn touch_write(ptr: *mut u8, len: usize) {
         if len > 0 {
             unsafe { touch_read(ptr, len) };
-            let i: usize = kani::any_where(|i| *i < len);
+            // No closures (`any_where`) in the stubs: CBMC cannot abstract a
+            // loop with a loop contract that calls one.
+            let i: usize = kani::any();
+            kani::assume(i < len);
             unsafe { ptr.add(i).write(kani::any()) };
         }
     }
 
     /// Whether a call may still fail with `EINTR`: once per harness, so the
     /// retry loops are exercised but stay bounded.
-    static EINTR_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    pub(crate) static EINTR_LEFT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(true);
 
     /// Any errno: `EINTR` at most once, else any other.
     pub(crate) fn any_errno() -> i32 {
         if kani::any() && EINTR_LEFT.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return libc::EINTR;
         }
-        kani::any_where(|e: &i32| *e > 0 && *e < 4096 && *e != libc::EINTR)
+        let e: i32 = kani::any();
+        kani::assume(e > 0 && e < 4096 && e != libc::EINTR);
+        e
     }
 
     pub(crate) fn open_tmpfile(_dir: &CStr) -> SysResult<RawFd> {
@@ -333,7 +352,8 @@ pub(crate) mod stubs {
         if kani::any() {
             return Err(any_errno());
         }
-        let n: usize = kani::any_where(|n| *n <= buf.len());
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
         unsafe { touch_write(buf.as_mut_ptr(), n) };
         Ok(n)
     }
@@ -342,7 +362,8 @@ pub(crate) mod stubs {
         if kani::any() {
             return Err(any_errno());
         }
-        let n: usize = kani::any_where(|n| *n <= buf.len());
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
         unsafe { touch_read(buf.as_ptr(), n) };
         Ok(n)
     }
@@ -364,20 +385,25 @@ pub(crate) mod stubs {
         }
     }
 
-    /// The first data byte at or after `offset`, or `ENXIO`. Kept small so
-    /// that loops over a small file stay bounded.
+    /// The first data byte at or after `offset`, or `ENXIO`.
     pub(crate) fn seek_data(_fd: RawFd, offset: u64) -> SysResult<u64> {
         match kani::any::<u8>() {
             0 => Err(libc::ENXIO),
             1 => Err(any_errno()),
-            _ => Ok(kani::any_where(|d: &u64| *d >= offset && *d <= offset + 64)),
+            _ => {
+                let d: u64 = kani::any();
+                kani::assume(d >= offset);
+                Ok(d)
+            }
         }
     }
 
     /// The first hole after the data byte `offset`: past it.
     pub(crate) fn seek_hole(_fd: RawFd, offset: u64) -> SysResult<u64> {
         if kani::any() {
-            Ok(kani::any_where(|h: &u64| *h > offset && *h <= offset + 64))
+            let h: u64 = kani::any();
+            kani::assume(h > offset);
+            Ok(h)
         } else {
             Err(any_errno())
         }
@@ -466,30 +492,30 @@ mod verification {
     }
 
     /// `pread_exact` fills exactly the buffer or fails, whatever the kernel
-    /// returns (short reads, `EINTR`, end of file).
+    /// returns (short reads, `EINTR`, end of file), for a buffer of any
+    /// length up to 4 KiB: the loop contract stands in for any number of
+    /// short reads.
     #[kani::proof]
-    #[kani::unwind(7)]
     #[kani::stub(pread, stubs::pread)]
     fn verify_pread_exact() {
-        let mut buf = [0u8; 4];
+        let mut buf = [0u8; 4096];
         let len: usize = kani::any_where(|l| *l <= buf.len());
         // Offsets are file offsets (`off_t`).
         let offset: u64 = kani::any_where(|o| *o <= i64::MAX as u64 / 2);
         let res = pread_exact(0, &mut buf[..len], offset);
-        kani::cover!(res.is_ok() && len > 1, "fills a buffer");
+        kani::cover!(res.is_ok() && len == 4096, "fills a page");
         kani::cover!(res.is_err(), "fails");
     }
 
     /// As [`verify_pread_exact`], for `pwrite_all`.
     #[kani::proof]
-    #[kani::unwind(7)]
     #[kani::stub(pwrite, stubs::pwrite)]
     fn verify_pwrite_all() {
-        let buf: [u8; 4] = kani::any();
+        let buf: [u8; 4096] = kani::any();
         let len: usize = kani::any_where(|l| *l <= buf.len());
         let offset: u64 = kani::any_where(|o| *o <= i64::MAX as u64 / 2);
         let res = pwrite_all(0, &buf[..len], offset);
-        kani::cover!(res.is_ok() && len > 1, "writes a buffer");
+        kani::cover!(res.is_ok() && len == 4096, "writes a page");
         kani::cover!(res.is_err(), "fails");
     }
 }

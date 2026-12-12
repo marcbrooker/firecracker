@@ -213,7 +213,8 @@ virtio-block drive on the MMIO transport.
   reset's unsafe code and the overlay's bookkeeping: `reset.rs`,
   `reset/pristine.rs`, `io/overlay.rs`, `io/async_io.rs`, `utils/sys.rs` and the
   layered UFFD example. System calls go through `utils::sys`, whose stubs model
-  the kernel.
+  the kernel. The retry loops in `utils::sys` have loop contracts
+  (`-Z loop-contracts`), so they are proved for any number of iterations.
 - `src/vmm/tests/reset.rs` resets a whole microVM and checks all of guest memory
   against the mark, and drives a block device through its queue on both IO
   engines, including a seeded differential test against a model of the disk.

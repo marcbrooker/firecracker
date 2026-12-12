@@ -161,8 +161,9 @@ host.
 - Fuzz: `overlay`.
 - Pytest: the host file is unchanged while marked; the guest reads the mark's
   contents after each reset; the written-out drive matches.
-- **Gaps**: Kani's bounds are small (up to 3 chunks, 2 bitmap words); loop
-  contracts could lift them.
+- **Gaps**: Kani's bounds are small (up to 3 chunks, 2 bitmap words). Loop
+  contracts would lift them, but Kani 0.68 cannot yet abstract these loops (see
+  R8).
 
 ### R3
 
@@ -205,9 +206,18 @@ host.
 
 - Kani: every harness above, with Kani's pointer and arithmetic checks, through
   `utils::sys` stubs that model the kernel.
+- Kani loop contracts (`-Z loop-contracts`): `pread_exact` and `pwrite_all`, the
+  retry loops every overlay copy and write-out goes through, are proved for any
+  number of short reads or writes (and an `EINTR`), on buffers of any length up
+  to 4 KiB, instead of a few iterations.
 - ASan: `src/vmm/tests/reset.rs` under `test_sanitizers.py`.
 - **Gaps**: Kani checks the code against modelled system calls, not the kernel
-  itself.
+  itself. The other loops (overlay runs and bitmaps, `copy_range`, `zero_range`,
+  the write-out's extents, the reset's page loops) stay bounded: with Kani 0.68
+  a loop contract fails when the loop body calls `min` or a closure (CBMC runs
+  out of memory), or uses `?` or builds values Kani cannot list as modified (the
+  inferred write set misses compiler temporaries), and the stubs had to avoid
+  closures for the same reason.
 
 ### R9
 
