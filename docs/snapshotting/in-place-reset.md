@@ -206,3 +206,20 @@ virtio-block drive on the MMIO transport.
   reads all of guest memory, and under UFFD that loads every page.
 - `PUT /snapshot/reset` can write the pages it copied back to a file
   (`dirty_bitmap_path`), for measuring how stable a workload's dirty set is.
+
+## Testing
+
+- Kani proofs (`#[cfg(kani)] mod verification` next to the code) cover the
+  reset's unsafe code and the overlay's bookkeeping: `reset.rs`,
+  `reset/pristine.rs`, `io/overlay.rs`, `io/async_io.rs`, `utils/sys.rs` and the
+  layered UFFD example. System calls go through `utils::sys`, whose stubs model
+  the kernel.
+- `src/vmm/tests/reset.rs` resets a whole microVM and checks all of guest memory
+  against the mark, and drives a block device through its queue on both IO
+  engines, including a seeded differential test against a model of the disk.
+  `test_sanitizers.py` runs it under ASan.
+- `src/vmm/fuzz` has the `overlay` fuzz target, the same differential test
+  driven by libFuzzer ([fuzzing](../fuzzing.md)).
+- `tests/integration_tests/functional/test_in_place_reset.py` checks booted
+  guests: their files, drive and clock after each reset, `drive_outputs`
+  snapshots and restores, vsock, and that repeated resets never hang the guest.

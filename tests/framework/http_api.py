@@ -111,7 +111,9 @@ class Resource:
             if self._api.error_callback:
                 self._api.error_callback(method, path, str(e))
             raise
-        if res.status_code != HTTPStatus.NO_CONTENT:
+        # A request either returns no content or, like an in-place reset,
+        # a JSON body with 200.
+        if res.status_code not in (HTTPStatus.NO_CONTENT, HTTPStatus.OK):
             json = res.json()
             msg = res.content
             if "fault_message" in json:
@@ -196,6 +198,8 @@ class Api:
         self.vsock = Resource(self, "/vsock")
         self.snapshot_create = Resource(self, "/snapshot/create")
         self.snapshot_load = Resource(self, "/snapshot/load")
+        self.snapshot_reset_mark = Resource(self, "/snapshot/reset-mark")
+        self.snapshot_reset = Resource(self, "/snapshot/reset")
         self.cpu_config = Resource(self, "/cpu-config")
         self.entropy = Resource(self, "/entropy")
         self.enclave = Resource(self, "/enclave")
