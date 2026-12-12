@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
+use std::path::Path;
 
 use vm_memory::{
     GuestMemoryBackend, GuestMemoryError, ReadVolatile, VolatileMemoryError, VolatileSlice,
@@ -150,7 +151,7 @@ impl SyncFileEngine {
     /// contents (`size` bytes). An overlay already in place is first
     /// written into the backing file, which then holds the drive as it is
     /// now.
-    pub fn start_overlay(&mut self, size: u64) -> Result<(), SyncIoError> {
+    pub fn start_overlay(&mut self, size: u64, dir: &Path) -> Result<(), SyncIoError> {
         if let Some(overlay) = self.overlay.as_mut() {
             overlay
                 .copy_dirty_to(&self.file)
@@ -159,7 +160,7 @@ impl SyncFileEngine {
             overlay.clear();
             return Ok(());
         }
-        self.overlay = Some(Overlay::create(&self.file, size).map_err(SyncIoError::Overlay)?);
+        self.overlay = Some(Overlay::create(dir, size).map_err(SyncIoError::Overlay)?);
         Ok(())
     }
 

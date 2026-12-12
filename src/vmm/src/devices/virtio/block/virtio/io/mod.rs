@@ -8,6 +8,7 @@ pub mod sync_io;
 
 use std::fmt::Debug;
 use std::fs::File;
+use std::path::Path;
 
 pub use self::async_io::{AsyncFileEngine, AsyncIoError};
 pub use self::format::{DiskImageFormat, VmdkFileEngine, VmdkIoError};
@@ -226,11 +227,13 @@ impl FileEngine {
     }
 
     /// Start (or restart, see [`SyncFileEngine::start_overlay`]) an
-    /// in-place reset overlay over this drive of `size` bytes.
-    pub fn start_overlay(&mut self, size: u64) -> Result<(), BlockIoError> {
+    /// in-place reset overlay over this drive of `size` bytes, in `dir`.
+    pub fn start_overlay(&mut self, size: u64, dir: &Path) -> Result<(), BlockIoError> {
         match self {
-            FileEngine::Sync(engine) => engine.start_overlay(size).map_err(BlockIoError::Sync),
-            FileEngine::Async(engine) => engine.start_overlay(size).map_err(BlockIoError::Async),
+            FileEngine::Sync(engine) => engine.start_overlay(size, dir).map_err(BlockIoError::Sync),
+            FileEngine::Async(engine) => {
+                engine.start_overlay(size, dir).map_err(BlockIoError::Async)
+            }
             FileEngine::Vmdk(_) => Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation)),
         }
     }
@@ -585,7 +588,9 @@ pub mod tests {
         tmp.as_file().write_all_at(&[0x11; LEN], 0).unwrap();
         let file = tmp.as_file().try_clone().unwrap();
         let mut engine = FileEngine::from_file(file, FileEngineType::Async).unwrap();
-        engine.start_overlay(u64::from(len32)).unwrap();
+        engine
+            .start_overlay(u64::from(len32), tmp.as_path().parent().unwrap())
+            .unwrap();
         let mem = create_mem();
         let addr = GuestAddress(0);
 

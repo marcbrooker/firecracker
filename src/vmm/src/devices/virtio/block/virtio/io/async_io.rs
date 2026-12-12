@@ -5,6 +5,7 @@ use std::fmt::Debug;
 use std::fs::File;
 use std::os::fd::RawFd;
 use std::os::unix::io::AsRawFd;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
@@ -231,7 +232,7 @@ impl AsyncFileEngine {
     /// contents (`size` bytes), as `SyncFileEngine::start_overlay` does.
     /// No operation may be in flight: the ring is made anew with the
     /// overlay registered.
-    pub fn start_overlay(&mut self, size: u64) -> Result<(), AsyncIoError> {
+    pub fn start_overlay(&mut self, size: u64, dir: &Path) -> Result<(), AsyncIoError> {
         if let Some(overlay) = self.overlay.as_mut() {
             overlay
                 .copy_dirty_to(&self.file)
@@ -243,7 +244,7 @@ impl AsyncFileEngine {
         if self.ring.num_ops() != 0 {
             return Err(AsyncIoError::InFlight(self.ring.num_ops()));
         }
-        let overlay = Overlay::create(&self.file, size).map_err(AsyncIoError::Overlay)?;
+        let overlay = Overlay::create(dir, size).map_err(AsyncIoError::Overlay)?;
         self.ring = Self::new_ring(
             vec![&self.file, &overlay.file],
             self.completion_evt.as_raw_fd(),

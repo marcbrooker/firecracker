@@ -121,13 +121,21 @@ impl VirtioBlock {
     /// backing file.
     pub fn start_overlay(&mut self) -> Result<(), String> {
         let id = self.config.drive_id.clone();
+        // The overlay goes next to the backing file, found from the path
+        // Firecracker opened it by, which is valid in its (possibly
+        // jailed) root.
+        let path = std::path::Path::new(&self.config.path_on_host);
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
         let worker = self
             .inline_worker()
             .ok_or_else(|| format!("drive {id} is not active"))?;
         let disk = &mut worker.resources.disk;
         let size = disk.nsectors << super::SECTOR_SHIFT;
         disk.file_engine
-            .start_overlay(size)
+            .start_overlay(size, &dir)
             .map_err(|e| format!("drive {id}: {e}"))
     }
 

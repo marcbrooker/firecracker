@@ -73,15 +73,6 @@ fn tmpfile_in(dir: &Path) -> io::Result<File> {
     Err(io::Error::from(ErrorKind::AlreadyExists))
 }
 
-/// The directory holding the open file `file`.
-fn dir_of(file: &File) -> io::Result<std::path::PathBuf> {
-    let real = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    Ok(real
-        .parent()
-        .unwrap_or_else(|| Path::new("/"))
-        .to_path_buf())
-}
-
 /// Bytes `copy_range` moves through memory at a time where the kernel
 /// cannot copy, and `zero_range` writes at a time.
 #[cfg(not(kani))]
@@ -160,10 +151,12 @@ fn sorted_unique(words: &[usize]) -> Vec<usize> {
 }
 
 impl Overlay {
-    /// An empty overlay for a drive of `size` bytes backed by `base`, in
-    /// `base`'s directory.
-    pub fn create(base: &File, size: u64) -> io::Result<Self> {
-        Self::over(tmpfile_in(&dir_of(base)?)?, size)
+    /// An empty overlay for a drive of `size` bytes, in `dir`: the
+    /// directory of the drive's backing file, as Firecracker opened it.
+    /// (Not found from the open file: `/proc/self/fd` gives the path from
+    /// the host's root, which a jailed Firecracker cannot reach.)
+    pub fn create(dir: &Path, size: u64) -> io::Result<Self> {
+        Self::over(tmpfile_in(dir)?, size)
     }
 
     /// An empty overlay in `file`, which is made `size` bytes long.
@@ -421,6 +414,11 @@ mod tests {
         (tmp, file)
     }
 
+    /// The directory test drives are made in.
+    fn dir() -> std::path::PathBuf {
+        std::env::temp_dir()
+    }
+
     /// The drive as the overlay presents it.
     fn view(base: &File, ov: &Overlay, offset: u64, len: u64) -> Vec<u8> {
         let mut out = vec![0u8; usize::try_from(len).unwrap()];
@@ -443,8 +441,8 @@ mod tests {
     #[test]
     fn test_overlay_partial_writes_and_clear() {
         let (_tmp, base) = base();
-        let before = view(&base, &Overlay::create(&base, SIZE).unwrap(), 0, SIZE);
-        let mut ov = Overlay::create(&base, SIZE).unwrap();
+        let before = view(&base, &Overlay::create(&dir(), SIZE).unwrap(), 0, SIZE);
+        let mut ov = Overlay::create(&dir(), SIZE).unwrap();
         let mut expect = before.clone();
 
         // A sector in the middle of chunk 1, a write across chunks 3-5, and
@@ -475,7 +473,7 @@ mod tests {
     #[test]
     fn test_overlay_discard_and_runs() {
         let (_tmp, base) = base();
-        let mut ov = Overlay::create(&base, SIZE).unwrap();
+        let mut ov = Overlay::create(&dir(), SIZE).unwrap();
         ov.discard(&base, 2 * CHUNK + 1024, CHUNK).unwrap();
         let got = view(&base, &ov, 2 * CHUNK, 2 * CHUNK);
         let mut raw = vec![0u8; usize::try_from(2 * CHUNK).unwrap()];
@@ -496,7 +494,7 @@ mod tests {
     #[test]
     fn test_write_out() {
         let (_tmp, base) = base();
-        let mut ov = Overlay::create(&base, SIZE).unwrap();
+        let mut ov = Overlay::create(&dir(), SIZE).unwrap();
         write(&base, &mut ov, 5 * CHUNK, &vec![9u8; 512]);
         let out = TempFile::new().unwrap();
         let bytes = write_out(&base, Some(&ov), SIZE, out.as_path(), false).unwrap();
