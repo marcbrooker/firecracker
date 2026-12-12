@@ -1,0 +1,25 @@
+[package]
+name = "vmm-fuzz"
+version = "0.0.0"
+authors = ["Amazon Firecracker team <firecracker-devel@amazon.com>"]
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vmm = { path = ".." }
+vmm-sys-util = "0.15.0"
+
+# Not part of the Firecracker workspace: built with cargo-fuzz, on nightly.
+[workspace]
+
+[[bin]]
+name = "overlay"
+path = "fuzz_targets/overlay.rs"
+test = false
+doc = false
+bench = false

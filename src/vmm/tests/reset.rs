@@ -8,163 +8,21 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::tests_outside_test_module)]
 
-use std::os::unix::fs::FileExt;
-use std::thread;
-use std::time::Duration;
+mod common;
 
-use vmm::devices::virtio::block::virtio::VirtioBlock;
+use common::{Driver, active_drive, file_contents, mark, reset};
 use vmm::devices::virtio::block::virtio::device::FileEngineType;
 use vmm::devices::virtio::block::virtio::test_utils::{default_block_with_path, set_queue};
 use vmm::devices::virtio::device::VirtioDevice;
-use vmm::devices::virtio::generated::virtio_blk::{
-    VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
-};
-use vmm::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
-use vmm::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
-use vmm::snapshot::Persist;
-use vmm::vstate::memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vmm::devices::virtio::test_utils::{default_interrupt, default_mem};
 use vmm_sys_util::tempfile::TempFile;
 
 /// Bytes in the test drive: 16 overlay chunks.
 const DISK: usize = 64 * 1024;
-/// Queue size of the test drive.
-const QSIZE: u16 = 16;
-/// Guest addresses of a request's header, status and data (`default_mem`
-/// is 64 KiB; the queue sits at 0).
-const HEADER: u64 = 0x1000;
-const STATUS: u64 = 0x3000;
-const DATA: u64 = 0x4000;
-/// Largest request: the data area up to the end of guest memory.
-const MAX_REQ: usize = 0x10000 - DATA as usize;
 
 /// The drive's contents at the mark.
 fn base_pattern() -> Vec<u8> {
     (0..DISK).map(|i| (i * 7 % 251) as u8).collect()
-}
-
-/// A guest driver issuing one request at a time on descriptor chain 0.
-struct Driver<'a> {
-    vq: VirtQueue<'a>,
-    mem: &'a GuestMemoryMmap,
-    /// Requests made available so far.
-    issued: u16,
-}
-
-impl<'a> Driver<'a> {
-    fn new(mem: &'a GuestMemoryMmap) -> Self {
-        Driver {
-            vq: VirtQueue::new(GuestAddress(0), mem, QSIZE),
-            mem,
-            issued: 0,
-        }
-    }
-
-    /// Put a request on the queue without waiting for it.
-    fn submit(&mut self, write: bool, offset: usize, len: usize) {
-        assert!(offset.is_multiple_of(512) && len.is_multiple_of(512) && len <= MAX_REQ);
-        let kind = if write {
-            VIRTIO_BLK_T_OUT
-        } else {
-            VIRTIO_BLK_T_IN
-        };
-        self.mem.write_obj(kind, GuestAddress(HEADER)).unwrap();
-        self.mem.write_obj(0u32, GuestAddress(HEADER + 4)).unwrap();
-        self.mem
-            .write_obj((offset / 512) as u64, GuestAddress(HEADER + 8))
-            .unwrap();
-        self.mem.write_obj(0xffu8, GuestAddress(STATUS)).unwrap();
-        let data_flags = if write {
-            VIRTQ_DESC_F_NEXT
-        } else {
-            VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
-        };
-        self.vq.dtable[0].set(HEADER, 16, VIRTQ_DESC_F_NEXT, 1);
-        self.vq.dtable[1].set(DATA, len as u32, data_flags, 2);
-        self.vq.dtable[2].set(STATUS, 1, VIRTQ_DESC_F_WRITE, 0);
-        self.vq.avail.ring[usize::from(self.issued % QSIZE)].set(0);
-        self.issued = self.issued.wrapping_add(1);
-        self.vq.avail.idx.set(self.issued);
-    }
-
-    /// Make a request and wait for it to complete successfully.
-    fn request(&mut self, block: &mut VirtioBlock, write: bool, offset: usize, len: usize) {
-        self.submit(write, offset, len);
-        block.process_virtio_queues().unwrap();
-        // The Async engine completes on its own; collect its completions.
-        for _ in 0..1000 {
-            if self.vq.used.idx.get() == self.issued {
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-            block.process_async_completion_event();
-        }
-        assert_eq!(self.vq.used.idx.get(), self.issued, "request not completed");
-        assert_eq!(
-            u32::from(self.mem.read_obj::<u8>(GuestAddress(STATUS)).unwrap()),
-            VIRTIO_BLK_S_OK
-        );
-    }
-
-    fn write(&mut self, block: &mut VirtioBlock, offset: usize, data: &[u8]) {
-        self.mem.write_slice(data, GuestAddress(DATA)).unwrap();
-        self.request(block, true, offset, data.len());
-    }
-
-    fn read(&mut self, block: &mut VirtioBlock, offset: usize, len: usize) -> Vec<u8> {
-        self.mem
-            .write_slice(&vec![0x5a; len], GuestAddress(DATA))
-            .unwrap();
-        self.request(block, false, offset, len);
-        let mut out = vec![0; len];
-        self.mem.read_slice(&mut out, GuestAddress(DATA)).unwrap();
-        out
-    }
-
-    /// The whole drive, as the guest reads it.
-    fn read_all(&mut self, block: &mut VirtioBlock) -> Vec<u8> {
-        let mut out = Vec::with_capacity(DISK);
-        for offset in (0..DISK).step_by(MAX_REQ / 4096 * 4096) {
-            let len = (DISK - offset).min(MAX_REQ / 4096 * 4096);
-            out.extend(self.read(block, offset, len));
-        }
-        out
-    }
-
-    /// A reset puts guest memory back, the driver's view of the queue
-    /// included: back to an empty queue.
-    fn reset(&mut self) {
-        self.issued = 0;
-        self.vq.avail.idx.set(0);
-        self.vq.used.idx.set(0);
-    }
-}
-
-/// A marked, activated drive over a file holding `base_pattern`.
-fn marked_drive(
-    engine: FileEngineType,
-    mem: &GuestMemoryMmap,
-    driver: &Driver,
-) -> (
-    TempFile,
-    VirtioBlock,
-    <VirtioBlock as Persist<'static>>::State,
-) {
-    let disk = TempFile::new().unwrap();
-    disk.as_file().write_all_at(&base_pattern(), 0).unwrap();
-    let mut block = default_block_with_path(disk.as_path().to_str().unwrap().to_string(), engine);
-    set_queue(&mut block, 0, driver.vq.create_queue());
-    block.set_acked_features(block.avail_features());
-    block.activate(mem.clone(), default_interrupt()).unwrap();
-    block.check_resettable().unwrap();
-    let state = block.save();
-    block.start_overlay().unwrap();
-    (disk, block, state)
-}
-
-fn backing_file(disk: &TempFile) -> Vec<u8> {
-    let mut raw = vec![0; DISK];
-    disk.as_file().read_exact_at(&mut raw, 0).unwrap();
-    raw
 }
 
 /// Writes through the device land in the overlay, never in the backing
@@ -175,8 +33,9 @@ fn test_drive_overlay_through_device() {
     for engine in [FileEngineType::Sync, FileEngineType::Async] {
         let mem = default_mem();
         let mut driver = Driver::new(&mem);
-        let (disk, mut block, state) = marked_drive(engine, &mem, &driver);
         let base = base_pattern();
+        let (disk, mut block) = active_drive(engine, &mem, &driver, &base, false);
+        let state = mark(&mut block, &mut driver);
 
         for cycle in 0..3u8 {
             let mut model = base.clone();
@@ -188,8 +47,12 @@ fn test_drive_overlay_through_device() {
                 driver.write(&mut block, offset, &data);
                 model[offset..offset + len].copy_from_slice(&data);
             }
-            assert_eq!(driver.read_all(&mut block), model, "{engine:?} {cycle}");
-            assert_eq!(backing_file(&disk), base, "backing file written");
+            assert_eq!(
+                driver.read_all(&mut block, DISK),
+                model,
+                "{engine:?} {cycle}"
+            );
+            assert_eq!(file_contents(&disk, DISK), base, "backing file written");
             // Chunks 0, 3-6 and 15.
             assert_eq!(block.overlay_bytes(), Some(6 * 4096));
 
@@ -197,11 +60,12 @@ fn test_drive_overlay_through_device() {
             block.write_out(out.as_path(), false).unwrap();
             assert_eq!(std::fs::read(out.as_path()).unwrap(), model);
 
-            block.drain_for_reset().unwrap();
-            block.reset_to_state(&state, &mem).unwrap();
-            assert_eq!(block.reset_overlay().unwrap(), 6 * 4096);
-            driver.reset();
-            assert_eq!(driver.read_all(&mut block), base, "{engine:?} {cycle}");
+            assert_eq!(reset(&mut block, &mut driver, &state), 6 * 4096);
+            assert_eq!(
+                driver.read_all(&mut block, DISK),
+                base,
+                "{engine:?} {cycle}"
+            );
             assert_eq!(block.overlay_bytes(), Some(0));
         }
     }
@@ -214,20 +78,39 @@ fn test_drive_overlay_through_device() {
 fn test_drive_reset_with_read_in_flight() {
     let mem = default_mem();
     let mut driver = Driver::new(&mem);
-    let (_disk, mut block, state) = marked_drive(FileEngineType::Async, &mem, &driver);
+    let (_disk, mut block) =
+        active_drive(FileEngineType::Async, &mem, &driver, &base_pattern(), false);
+    let state = mark(&mut block, &mut driver);
     for _ in 0..20 {
         driver.write(&mut block, 4096, &[0xee; 4096]);
         // A read across the overlay and the backing file, not waited for.
         driver.submit(false, 0, 3 * 4096);
         block.process_virtio_queues().unwrap();
 
-        block.drain_for_reset().unwrap();
-        block.reset_to_state(&state, &mem).unwrap();
-        block.reset_overlay().unwrap();
-        driver.reset();
+        reset(&mut block, &mut driver, &state);
         block.process_async_completion_event();
         assert_eq!(driver.vq.used.idx.get(), 0, "a dropped read completed");
-        assert_eq!(driver.read_all(&mut block), base_pattern());
+        assert_eq!(driver.read_all(&mut block, DISK), base_pattern());
+    }
+}
+
+/// A few thousand random sequences of writes, reads, discards, flushes,
+/// resets (some with a read in flight), marks and write-outs, each checked
+/// against a model of the disk: the differential test the `overlay` fuzz
+/// target runs, from a fixed seed so it runs on stable in CI.
+#[test]
+fn test_drive_overlay_differential() {
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for _ in 0..300 {
+        let len = 4 + (next() % 200) as usize;
+        let input: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        common::differential(&input);
     }
 }
 
