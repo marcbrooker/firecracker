@@ -275,6 +275,9 @@ impl VirtioBlock {
             )
             .map_err(VirtioBlockError::Persist)?;
         resources.is_io_engine_throttled = false;
+        self.lock_rate_limiter()
+            .restore_in_place(&state.rate_limiter_state)
+            .map_err(VirtioBlockError::RateLimiter)?;
         Ok(())
     }
 }

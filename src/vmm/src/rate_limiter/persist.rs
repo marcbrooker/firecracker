@@ -93,6 +93,22 @@ impl Persist<'_> for RateLimiter {
     }
 }
 
+impl RateLimiter {
+    /// Put the token buckets back to `state`, for an in-place reset. The
+    /// timer fd stays the same (an event manager has it registered): it is
+    /// disarmed and drained, so the limiter is not blocked and no stale
+    /// event is pending.
+    pub fn restore_in_place(&mut self, state: &RateLimiterState) -> Result<(), io::Error> {
+        let restored = <Self as Persist>::restore((), state)?;
+        self.ops = restored.ops;
+        self.bandwidth = restored.bandwidth;
+        self.timer_fd.arm(Duration::ZERO, None);
+        self.timer_fd.read();
+        self.timer_active.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -123,6 +139,24 @@ mod tests {
         let restored_state = bitcode::deserialize(&serialized_data).unwrap();
         let restored_tb = TokenBucket::restore((), &restored_state).unwrap();
         assert!(tb.partial_eq(&restored_tb));
+    }
+
+    #[test]
+    fn test_rate_limiter_restore_in_place() {
+        let mut rate_limiter = RateLimiter::new(100, 0, 100_000, 10, 0, 100_000);
+        let state = rate_limiter.save();
+        let fd = rate_limiter.as_raw_fd();
+
+        // Block it: the timer is armed and the limiter blocked.
+        assert!(rate_limiter.consume(100, TokenType::Bytes));
+        assert!(!rate_limiter.consume(1, TokenType::Bytes));
+        assert!(rate_limiter.is_blocked());
+
+        rate_limiter.restore_in_place(&state).unwrap();
+        assert!(!rate_limiter.is_blocked());
+        assert!(!rate_limiter.timer_fd.is_armed());
+        assert_eq!(rate_limiter.as_raw_fd(), fd);
+        assert!(rate_limiter.consume(100, TokenType::Bytes));
     }
 
     #[test]

@@ -35,7 +35,8 @@ repository.
 - **A guest device reset with a read in flight loses memory restoration** (R1,
   R3). The block device's reset drains io_uring with `drain(true)` and drops the
   completions without marking the guest pages the kernel wrote as dirty, so the
-  next reset to the mark does not put them back.
+  next reset to the mark does not put them back. *Fixed:* the device reset
+  waits for the I/O in flight with `drain_for_reset`, which marks the pages.
 - **A reset that will be refused restores memory first** (R7). *Fixed:* a
   read-only check of the devices and drives runs before the drain. `reset_paused`
   drains I/O and restores guest memory before it checks that each drive and
@@ -62,7 +63,10 @@ repository.
   completion eventfd keeps the discarded timeline's count (an interrupt after
   the reset when the guest has not negotiated `EVENT_IDX`), and the rate
   limiter's tokens and `is_blocked` are not reset, so a request served at the
-  mark can be throttled after the reset.
+  mark can be throttled after the reset. *Fixed:* the reset clears the
+  eventfd and puts the rate limiter's buckets back (`restore_in_place`, same
+  timer fd, disarmed). A limiter that was blocked at the mark is restored
+  unblocked, since the saved state does not record it.
 - **vCPU fan-out replies are not matched to requests**: `pause_vcpus`,
   `resume_vcpus` and `reset_vcpus` return at the first unexpected reply and a
   reply that arrives after `recv_timeout` stays queued, so a later command reads
@@ -73,9 +77,11 @@ repository.
   writes KVM ignores once LPIs are enabled (on kernel 6.18 `EnableLPIs` itself
   is cleared).
 - **The async engine marks a chunk dirty when a write is submitted**, and a
-  failed write leaves the chunk reading zeros or stale bytes (R2).
+  failed write leaves the chunk reading zeros or stale bytes (R2). *Fixed:*
+  the chunks are marked when the write completes successfully.
 - **`update_file` on an async drive drops in-flight requests** without
-  completing them. This predates the reset feature (7df135919).
+  completing them. This predates the reset feature (7df135919). *Fixed:* the
+  update finishes them into the used ring first, as a snapshot does.
 
 ## Not confirmed
 

@@ -147,6 +147,9 @@ enum Slot {
 pub struct WrappedRequest {
     addr: Option<GuestAddress>,
     slot: Slot,
+    /// For a write into the overlay: (offset, length, chunks held by
+    /// `Overlay::begin_write`), settled when it completes.
+    overlay_write: Option<(u64, u64, Vec<u64>)>,
 }
 
 impl WrappedRequest {
@@ -154,6 +157,7 @@ impl WrappedRequest {
         WrappedRequest {
             addr: None,
             slot: Slot::Whole(req),
+            overlay_write: None,
         }
     }
 
@@ -161,6 +165,7 @@ impl WrappedRequest {
         WrappedRequest {
             addr: Some(addr),
             slot: Slot::Whole(req),
+            overlay_write: None,
         }
     }
 
@@ -275,6 +280,11 @@ impl AsyncFileEngine {
         self.overlay.as_mut().map(Overlay::clear)
     }
 
+    /// Operations submitted and not yet taken off the ring.
+    pub fn in_flight(&self) -> u32 {
+        self.ring.num_ops()
+    }
+
     pub fn completion_evt(&self) -> &EventFd {
         &self.completion_evt
     }
@@ -345,6 +355,7 @@ impl AsyncFileEngine {
             let wrapped = WrappedRequest {
                 addr: Some(addr.unchecked_add(u64::from(part.at))),
                 slot: Slot::Part(Arc::clone(&split)),
+                overlay_write: None,
             };
             let fd = if part.in_overlay { OVERLAY_FD } else { BASE_FD };
             // The kernel writes `part.len` bytes at `buf + part.at`, within
@@ -391,8 +402,10 @@ impl AsyncFileEngine {
         };
 
         // With an overlay the write goes there; a chunk it covers in part is
-        // copied up first, here, and the chunks are marked when it is
-        // submitted (a read submitted after it then reads the overlay).
+        // copied up first, here. The chunks are marked when the write
+        // completes successfully (`do_pop`), so a failed write leaves them
+        // reading the backing file. A read submitted before then reads the
+        // old data, which the guest may not rely on.
         let fd = match self.overlay.as_mut() {
             Some(overlay) => {
                 if let Err(err) = overlay.prepare_write(&self.file, offset, u64::from(count)) {
@@ -406,7 +419,11 @@ impl AsyncFileEngine {
             None => BASE_FD,
         };
 
-        let wrapped_user_data = WrappedRequest::new(req);
+        let mut wrapped_user_data = WrappedRequest::new(req);
+        if let Some(overlay) = self.overlay.as_mut() {
+            let held = overlay.begin_write(offset, u64::from(count));
+            wrapped_user_data.overlay_write = Some((offset, u64::from(count), held));
+        }
 
         self.ring
             .push(Operation::write(
@@ -416,14 +433,17 @@ impl AsyncFileEngine {
                 offset,
                 wrapped_user_data,
             ))
-            .map_err(|(io_uring_error, data)| RequestError {
-                req: data.take_req(),
-                error: AsyncIoError::IoUring(io_uring_error),
-            })?;
-        if let Some(overlay) = self.overlay.as_mut() {
-            overlay.finish_write(offset, u64::from(count));
-        }
-        Ok(())
+            .map_err(|(io_uring_error, mut data)| {
+                if let (Some(overlay), Some((offset, len, held))) =
+                    (self.overlay.as_mut(), data.overlay_write.take())
+                {
+                    overlay.end_write(offset, len, &held, false);
+                }
+                RequestError {
+                    req: data.take_req(),
+                    error: AsyncIoError::IoUring(io_uring_error),
+                }
+            })
     }
 
     pub fn push_flush(&mut self, req: PendingRequest) -> Result<(), RequestError<AsyncIoError>> {
@@ -462,6 +482,7 @@ impl AsyncFileEngine {
         if discard_cqes {
             // Drain the completion queue so that we may deallocate the user_data fields.
             while self.do_pop()?.is_some() {}
+            self.clear_completion_evt();
         }
 
         Ok(())
@@ -476,6 +497,7 @@ impl AsyncFileEngine {
             .submit_and_wait_all()
             .map_err(AsyncIoError::IoUring)?;
         while self.pop(mem)?.is_some() {}
+        self.clear_completion_evt();
         Ok(())
     }
 
@@ -494,7 +516,32 @@ impl AsyncFileEngine {
     }
 
     fn do_pop(&mut self) -> Result<Option<Cqe<WrappedRequest>>, AsyncIoError> {
-        self.ring.pop().map_err(AsyncIoError::IoUring)
+        let Some(cqe) = self.ring.pop().map_err(AsyncIoError::IoUring)? else {
+            return Ok(None);
+        };
+        // A write into the overlay marks its chunks only if it wrote all its bytes.
+        let wrote = cqe.result().ok();
+        let overlay = self.overlay.as_mut();
+        Ok(Some(cqe.map_user_data(|mut wrapped| {
+            if let (Some(overlay), Some((offset, len, held))) =
+                (overlay, wrapped.overlay_write.take())
+            {
+                overlay.end_write(
+                    offset,
+                    len,
+                    &held,
+                    wrote.is_some_and(|n| u64::from(n) == len),
+                );
+            }
+            wrapped
+        })))
+    }
+
+    /// Read the completion eventfd, so it holds no count for a completion
+    /// already taken off the ring.
+    fn clear_completion_evt(&self) {
+        // Nonblocking: an eventfd with no count fails with EAGAIN.
+        let _ = self.completion_evt.read();
     }
 
     pub fn pop(

@@ -159,6 +159,10 @@ it grows to the most the guest wrote in one cycle and stays there.
 - A write that covers only part of a chunk not yet in the overlay first copies
   that chunk from the backing file. Linux guests write in 4 KiB blocks, so this
   is rare.
+- The Async engine marks the chunks of a write when it completes
+  successfully, so a failed write leaves them reading the backing file. (A
+  failed whole-chunk write racing a partial write to the same chunk can still
+  leave the rest of the chunk unwritten.)
 - A discard punches a hole in the overlay (or writes zeros where holes cannot be
   punched); the backing file is untouched.
 - A flush syncs the overlay. If Firecracker stops while marked, the backing file

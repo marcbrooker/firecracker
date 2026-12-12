@@ -325,6 +325,16 @@ impl BlockWorker {
         disk_image_path: String,
         read_only: bool,
     ) -> Result<u64, VirtioBlockError> {
+        // The new ring would never complete what the old one has in flight:
+        // finish it into the used ring first, as for a snapshot.
+        let in_flight = match &self.resources.disk.file_engine {
+            FileEngine::Async(engine) => engine.in_flight() > 0,
+            _ => false,
+        };
+        if in_flight {
+            self.drain(false);
+            self.process_async_completion_queue();
+        }
         self.resources.disk.update(disk_image_path, read_only)?;
         Ok(self.resources.disk.nsectors)
     }

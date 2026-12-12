@@ -1054,7 +1054,18 @@ impl VirtioDevice for VirtioBlock {
                     .collect();
                 (resources, active.worker_handles)
             }
-            BlockRuntimeState::Inline(worker) => (vec![worker.resources], Vec::new()),
+            BlockRuntimeState::Inline(mut worker) => {
+                // Wait for the I/O in flight here, where guest memory is
+                // known, so what reads wrote is marked dirty and an
+                // in-place reset puts it back.
+                worker
+                    .resources
+                    .disk
+                    .file_engine
+                    .drain_for_reset(&worker.active_state.mem)
+                    .expect("Failed to reset block IO engine");
+                (vec![worker.resources], Vec::new())
+            }
             BlockRuntimeState::Configuring(resources, worker_handles) => {
                 (resources, worker_handles)
             }
