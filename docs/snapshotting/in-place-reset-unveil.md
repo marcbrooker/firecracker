@@ -70,12 +70,15 @@ repository.
 - **vCPU fan-out replies are not matched to requests**: `pause_vcpus`,
   `resume_vcpus` and `reset_vcpus` return at the first unexpected reply and a
   reply that arrives after `recv_timeout` stays queued, so a later command reads
-  a stale answer.
+  a stale answer. **Fixed:** every vCPU's reply is read for each fan-out, and
+  replies left over from an earlier command are dropped before a new one.
 - **A mark taken inside the arch-timer handler is not restored**: KVM ignores
-  the write of the timer interrupt's active bit.
+  the write of the timer interrupt's active bit. Not fixed: a design choice
+  (spec A5), see the fix report.
 - **GIC redistributor LPI state**: `PROPBASER` and `PENDBASER` are restored with
   writes KVM ignores once LPIs are enabled (on kernel 6.18 `EnableLPIs` itself
-  is cleared).
+  is cleared). **Fixed:** `EnableLPIs` is cleared before the bases are written;
+  the saved `GICR_CTLR` is restored last.
 - **The async engine marks a chunk dirty when a write is submitted**, and a
   failed write leaves the chunk reading zeros or stale bytes (R2). *Fixed:*
   the chunks are marked when the write completes successfully.

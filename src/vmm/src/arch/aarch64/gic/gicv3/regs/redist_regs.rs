@@ -9,6 +9,7 @@ use crate::arch::aarch64::gic::regs::{GicRegState, SimpleReg, VgicRegEngine};
 
 // Relevant PPI redistributor registers that we want to save/restore.
 const GICR_CTLR: SimpleReg = SimpleReg::new(0x0000, 4);
+const GICR_CTLR_ENABLE_LPIS: u32 = 1;
 const GICR_STATUSR: SimpleReg = SimpleReg::new(0x0010, 4);
 const GICR_WAKER: SimpleReg = SimpleReg::new(0x0014, 4);
 const GICR_PROPBASER: SimpleReg = SimpleReg::new(0x0070, 8);
@@ -80,6 +81,12 @@ pub(crate) fn set_redist_regs(
     mpidr: u64,
     data: &[GicRegState<u32>],
 ) -> Result<(), GicError> {
+    // KVM ignores writes to GICR_PROPBASER/GICR_PENDBASER while the redistributor has
+    // LPIs enabled (e.g. a guest that set them up after the state was saved). Disable
+    // them first; the saved GICR_CTLR is written last and re-enables them if needed.
+    let mut ctlr = RedistRegEngine::get_reg_data(fd, &GICR_CTLR, mpidr)?;
+    ctlr.chunks[0] &= !GICR_CTLR_ENABLE_LPIS;
+    RedistRegEngine::set_reg_data(fd, &GICR_CTLR, &ctlr, mpidr)?;
     RedistRegEngine::set_regs_data(fd, redist_regs(), data, mpidr)
 }
 
@@ -130,7 +137,7 @@ mod tests {
         let res = set_redist_regs(gic_fd.device_fd(), gicr_typer, &state);
         assert_eq!(
             format!("{:?}", res.unwrap_err()),
-            "DeviceAttribute(Error(9), true, 5)"
+            "DeviceAttribute(Error(9), false, 5)"
         );
 
         let res = get_redist_regs(gic_fd.device_fd(), gicr_typer);
