@@ -238,6 +238,16 @@ impl FileEngine {
         }
     }
 
+    /// Write the overlay's writes into the backing file and drop the
+    /// overlay (a failed mark). Does nothing without an overlay.
+    pub fn end_overlay(&mut self) -> Result<(), BlockIoError> {
+        match self {
+            FileEngine::Sync(engine) => engine.end_overlay().map_err(BlockIoError::Sync),
+            FileEngine::Async(engine) => engine.end_overlay().map_err(BlockIoError::Async),
+            FileEngine::Vmdk(_) => Ok(()),
+        }
+    }
+
     /// Drop the overlay's writes; `None` if there is no overlay.
     pub fn reset_overlay(&mut self) -> Option<u64> {
         match self {

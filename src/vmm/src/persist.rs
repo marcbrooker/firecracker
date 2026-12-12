@@ -157,7 +157,15 @@ pub fn create_snapshot(
 
     // A drive with writes since an in-place reset mark has them only in its
     // overlay, so it must be written out; every drive named must exist.
-    let writing_out = !params.drive_outputs.is_empty() || vmm.reset_point.is_some();
+    // Whether a drive has an overlay is asked of the drive, not of the mark:
+    // a failed mark must not leave one unseen. (Drives on other transports
+    // have none: the error is the transport's, not a drive's.)
+    let mut overlaid = false;
+    let _ = vmm.device_manager.for_each_drive(|_, block| {
+        overlaid |= block.overlay_bytes().is_some();
+        Ok(())
+    });
+    let writing_out = !params.drive_outputs.is_empty() || overlaid;
     if writing_out {
         let mut found = Vec::new();
         vmm.device_manager

@@ -532,6 +532,11 @@ impl Vmm {
 
     /// Sends a resume command to the vCPUs.
     pub fn resume_vm(&mut self) -> Result<(), VmmError> {
+        if self.reset_point.as_ref().is_some_and(|rp| rp.incomplete) {
+            return Err(VmmError::Reset(
+                "an in-place reset failed part way: reset or mark again before resuming".into(),
+            ));
+        }
         let kvm_vm = self
             .vm
             .as_kvm()
@@ -652,6 +657,17 @@ impl Vmm {
         drive_id: &str,
         path_on_host: String,
     ) -> Result<(), VmmError> {
+        // The overlay of a marked drive belongs to its backing file.
+        if self
+            .reset_point
+            .as_ref()
+            .is_some_and(|rp| rp.has_drive(drive_id))
+        {
+            return Err(VmmError::Reset(format!(
+                "drive {drive_id} is marked for in-place reset: its path_on_host cannot change \
+                 while the mark is held"
+            )));
+        }
         self.device_manager
             .with_virtio_device(drive_id, |block: &mut Block| {
                 block.update_disk_image(path_on_host)

@@ -139,6 +139,22 @@ impl VirtioBlock {
             .map_err(|e| format!("drive {id}: {e}"))
     }
 
+    /// Undo `start_overlay`: write the overlay's writes into the backing
+    /// file, which then holds the drive as it is now, and drop the overlay.
+    /// Does nothing for a drive without one.
+    pub fn end_overlay(&mut self) -> Result<(), String> {
+        let id = self.config.drive_id.clone();
+        match self.inline_worker() {
+            Some(worker) => worker
+                .resources
+                .disk
+                .file_engine
+                .end_overlay()
+                .map_err(|e| format!("drive {id}: {e}")),
+            None => Ok(()),
+        }
+    }
+
     /// First step of an in-place reset, before guest memory is put back:
     /// wait for the drive's I/O in flight (Async engine) and drop its
     /// results, so nothing completes into the memory or the queue the reset
@@ -217,6 +233,19 @@ impl VirtioBlock {
                 .map(|o| o.dirty_runs().iter().map(|(_, len)| len).sum()),
             _ => None,
         }
+    }
+
+    /// Whether `reset_to_state(state)` would get past its own checks, and
+    /// the drive can be reset at all, changing nothing.
+    pub fn check_reset_to(&self, state: &VirtioBlockState) -> Result<(), String> {
+        self.check_resettable()?;
+        if state.disk_path != self.config.path_on_host {
+            return Err(format!(
+                "drive {}: backing file is {}, not {} as marked",
+                self.config.drive_id, self.config.path_on_host, state.disk_path
+            ));
+        }
+        Ok(())
     }
 
     /// Put this live drive back to `state` in place, for an in-place reset

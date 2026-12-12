@@ -269,4 +269,50 @@ mod microvm {
         assert!(e.contains("dirty page tracking"), "{e}");
         vmm.lock().unwrap().stop(FcExitCode::Ok);
     }
+
+    /// A reset that fails (here: the dirty-bitmap file cannot be written)
+    /// must leave the VM so that a retried reset still puts back every page
+    /// written since the mark (R1, R5, R6).
+    #[test]
+    fn test_reset_retry_after_failed_reset() {
+        let mut wrong = Vec::new();
+        for hot_pages in [false, true] {
+            let (vmm, _evmgr) = dirty_tracking_vmm(None);
+            act(&vmm, VmmAction::Pause).unwrap();
+            act(
+                &vmm,
+                VmmAction::MarkResetPoint(MarkParams {
+                    hot_pages,
+                    uffd_refetch: false,
+                }),
+            )
+            .unwrap();
+            let marked = memory(&vmm);
+            act(&vmm, VmmAction::Resume).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            act(&vmm, VmmAction::Pause).unwrap();
+            scribble(&vmm, 1);
+            assert!(memory(&vmm) != marked, "scribble changed nothing");
+
+            // First reset fails after the dirty set was consumed.
+            act(
+                &vmm,
+                VmmAction::ResetToMark(ResetParams {
+                    dirty_bitmap_path: Some("/nonexistent-dir/dirty.bitmap".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap_err();
+            // Retry without the bad path.
+            act(&vmm, VmmAction::ResetToMark(ResetParams::default())).unwrap();
+            if memory(&vmm) != marked {
+                wrong.push(hot_pages);
+            }
+            vmm.lock().unwrap().stop(FcExitCode::Ok);
+        }
+        assert!(
+            wrong.is_empty(),
+            "retried reset returned Ok but memory differs from the mark (hot_pages {wrong:?})"
+        );
+    }
 }

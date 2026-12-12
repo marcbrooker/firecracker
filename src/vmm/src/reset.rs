@@ -50,6 +50,8 @@ use crate::vstate::vm::{VmError, or_dirty_bitmap};
 use crate::{DirtyBitmap, VmState, Vmm, VmmError};
 
 mod pristine;
+#[cfg(test)]
+mod tests;
 use pristine::{Pristine, Source, UffdMode};
 
 /// What `mark` recorded.
@@ -70,6 +72,16 @@ pub struct ResetPoint {
     /// hot: it is left writable (no write-protect fault) and compared with
     /// its marked contents on every reset.
     hot: Option<std::sync::Mutex<Vec<Vec<u8>>>>,
+    /// A reset failed part way: the microVM is partly reset and must not be
+    /// resumed until a reset succeeds or it is marked again (R7).
+    pub(crate) incomplete: bool,
+}
+
+impl ResetPoint {
+    /// Whether the drive `id` is marked (has an overlay since the mark).
+    pub fn has_drive(&self, id: &str) -> bool {
+        self.disks.iter().any(|d| d == id)
+    }
 }
 
 /// What a reset did, returned by the API.
@@ -128,6 +140,17 @@ fn take_since_mark(kvm_vm: &KvmVm) -> DirtyBitmap {
     since.replace(DirtyBitmap::new()).unwrap_or_default()
 }
 
+/// Give back pages [`take_since_mark`] took, for a reset that failed before
+/// it put them back: a retried reset must see them again.
+fn restore_since_mark(kvm_vm: &KvmVm, taken: &DirtyBitmap) {
+    let mut since = kvm_vm
+        .common
+        .dirty_since_mark
+        .lock()
+        .expect("Poisoned lock");
+    or_dirty_bitmap(since.get_or_insert_with(DirtyBitmap::new), taken);
+}
+
 /// Bit `p` of a bitmap word slice.
 fn bit(words: &[u64], p: usize) -> bool {
     words.get(p / 64).is_some_and(|w| w >> (p % 64) & 1 == 1)
@@ -141,17 +164,38 @@ fn reset_memory(
     params: &ResetParams,
     stats: &mut ResetStats,
 ) -> Result<(), VmmError> {
-    let page = host_page_size();
     let mut dirty = take_since_mark(kvm_vm);
-    or_dirty_bitmap(&mut dirty, &kvm_vm.take_dirty_since_last()?);
+    let result = kvm_vm
+        .take_dirty_since_last()
+        .map_err(VmmError::from)
+        .and_then(|log| {
+            or_dirty_bitmap(&mut dirty, &log);
+            reset_memory_from(kvm_vm, rp, params, stats, &dirty)
+        });
+    if result.is_err() {
+        // What was taken goes back, so a retried reset sees the pages.
+        restore_since_mark(kvm_vm, &dirty);
+    }
+    result
+}
+
+/// [`reset_memory`] for the pages in `dirty`.
+fn reset_memory_from(
+    kvm_vm: &KvmVm,
+    rp: &ResetPoint,
+    params: &ResetParams,
+    stats: &mut ResetStats,
+    dirty: &DirtyBitmap,
+) -> Result<(), VmmError> {
+    let page = host_page_size();
     if let Some(path) = &params.dirty_bitmap_path {
-        write_bitmap(path, &dirty).map_err(|e| err(format!("{}: {e}", path.display())))?;
+        write_bitmap(path, dirty).map_err(|e| err(format!("{}: {e}", path.display())))?;
     }
     let mut pristine = rp.pristine.lock().expect("Poisoned lock");
     for ((region, bits), src) in kvm_vm
         .guest_memory()
         .iter()
-        .zip(&dirty)
+        .zip(dirty)
         .zip(pristine.iter_mut())
     {
         for (i, (slot, plugged)) in region.slots().enumerate() {
@@ -329,12 +373,31 @@ fn reset_memory_hot(
     params: &ResetParams,
     stats: &mut ResetStats,
 ) -> Result<(), VmmError> {
-    let page = host_page_size();
-    let guest_memory = kvm_vm.guest_memory();
     // Pages that may have been written: Firecracker's own dirty bits, pages
     // a snapshot took from the log, and the log, read without clearing it.
     let mut cand = take_since_mark(kvm_vm);
-    or_dirty_bitmap(&mut cand, &guest_memory.take_dirty());
+    or_dirty_bitmap(&mut cand, &kvm_vm.guest_memory().take_dirty());
+    let result = reset_memory_hot_from(kvm_vm, rp, hot, params, stats, &mut cand);
+    if result.is_err() {
+        // What was taken goes back (the log's pages with it, which only
+        // costs a comparison), so a retried reset sees the pages.
+        restore_since_mark(kvm_vm, &cand);
+    }
+    result
+}
+
+/// [`reset_memory_hot`] for the candidate pages `cand`, to which the dirty
+/// log is added.
+fn reset_memory_hot_from(
+    kvm_vm: &KvmVm,
+    rp: &ResetPoint,
+    hot: &mut [Vec<u8>],
+    params: &ResetParams,
+    stats: &mut ResetStats,
+    cand: &mut DirtyBitmap,
+) -> Result<(), VmmError> {
+    let page = host_page_size();
+    let guest_memory = kvm_vm.guest_memory();
     let mut logs: Vec<Vec<(u32, usize, Vec<u64>)>> = Vec::new();
     for region in guest_memory.iter() {
         let mut region_logs = Vec::new();
@@ -357,7 +420,7 @@ fn reset_memory_hot(
         }
     }
     if let Some(path) = &params.dirty_bitmap_path {
-        write_bitmap(path, &cand).map_err(|e| err(format!("{}: {e}", path.display())))?;
+        write_bitmap(path, cand).map_err(|e| err(format!("{}: {e}", path.display())))?;
     }
 
     // Per slot: (slot, pages, bitmap of pages to write-protect again).
@@ -470,11 +533,8 @@ impl Vmm {
                 "in-place reset needs dirty page tracking (track_dirty_pages)",
             ));
         }
-        if params.hot_pages {
-            kvm_vm.enable_manual_dirty_log()?;
-        }
-        self.reset_point = None;
-
+        // Saving the state changes nothing, so it goes first: if it fails,
+        // the microVM and an earlier mark are as they were.
         let vm_info = VmInfo::from(&*self);
         let mut state = self
             .save_state(&vm_info)
@@ -484,16 +544,29 @@ impl Vmm {
             .map(Arc::new)
             .collect();
 
-        // From here each writable drive's backing file stays as it is now,
-        // and writes go to an overlay (`io::overlay`).
+        // From here the earlier mark is gone: re-marking writes a drive's
+        // overlay into its backing file. Each writable drive's backing file
+        // stays as it is now, and writes go to an overlay (`io::overlay`).
+        // A step failing from here on ends the overlays again, so a failed
+        // mark leaves no mark and no overlay (R7).
+        self.reset_point = None;
         let mut disks = Vec::new();
-        self.device_manager
+        let started = self
+            .device_manager
             .for_each_writable_drive(|id, block| {
                 block.start_overlay()?;
                 disks.push(id.to_string());
                 Ok(())
             })
-            .map_err(err)?;
+            .map_err(err);
+        if let Err(e) = started.and_then(|()| {
+            if params.hot_pages {
+                kvm_vm.enable_manual_dirty_log()?;
+            }
+            Ok(())
+        }) {
+            return Err(self.end_overlays(e));
+        }
 
         let uffd = match (kvm_vm.common.uffd.is_some(), params.uffd_refetch) {
             (false, _) => UffdMode::None,
@@ -520,7 +593,10 @@ impl Vmm {
             .lock()
             .expect("Poisoned lock")
             .take();
-        let base_dirty = kvm_vm.take_dirty_bitmap()?;
+        let base_dirty = match kvm_vm.take_dirty_bitmap() {
+            Ok(base_dirty) => base_dirty,
+            Err(e) => return Err(self.end_overlays(e.into())),
+        };
         *kvm_vm.common.dirty_base.lock().expect("Poisoned lock") = Some(base_dirty.clone());
         *kvm_vm
             .common
@@ -535,8 +611,30 @@ impl Vmm {
             base_dirty,
             disks,
             hot: params.hot_pages.then(|| std::sync::Mutex::new(hot)),
+            incomplete: false,
         }));
         Ok(())
+    }
+
+    /// A mark failed with `cause`: write every drive's overlay into its
+    /// backing file and drop it. Returns `cause`, with the drives that could
+    /// not be ended named.
+    fn end_overlays(&mut self, cause: VmmError) -> VmmError {
+        let mut failed = Vec::new();
+        let _ = self.device_manager.for_each_writable_drive(|_, block| {
+            if let Err(e) = block.end_overlay() {
+                failed.push(e);
+            }
+            Ok(())
+        });
+        if failed.is_empty() {
+            cause
+        } else {
+            err(format!(
+                "{cause}; ending the overlays: {}",
+                failed.join("; ")
+            ))
+        }
     }
 
     /// Put the VM back to the reset point. It must be paused, and stays
@@ -556,10 +654,46 @@ impl Vmm {
         Ok(stats)
     }
 
+    /// What can be decided without touching anything, before a reset starts
+    /// (R7: a refused reset changes nothing): every drive and device is as
+    /// the mark left it.
+    fn check_reset_ready(&self, rp: &ResetPoint) -> Result<(), String> {
+        self.device_manager.check_resettable()?;
+        self.device_manager
+            .check_reset_virtio_to(&rp.state.device_states)?;
+        self.device_manager.for_each_writable_drive(|id, block| {
+            if !rp.disks.iter().any(|d| d == id) {
+                return Err(format!("drive {id} was not marked"));
+            }
+            if block.overlay_bytes().is_none() {
+                return Err(format!("drive {id} has no overlay"));
+            }
+            Ok(())
+        })
+    }
+
     fn reset_paused(&mut self, params: &ResetParams) -> Result<ResetStats, VmmError> {
         if self.instance_info.state != VmState::Paused {
             return Err(err("the VM must be paused"));
         }
+        let rp = self
+            .reset_point
+            .as_ref()
+            .ok_or_else(|| err("no reset point is marked"))?;
+        self.check_reset_ready(rp).map_err(err)?;
+        // From here the reset changes the microVM; until it has succeeded
+        // the microVM is partly reset and must not be resumed (R7).
+        if let Some(rp) = self.reset_point.as_mut() {
+            rp.incomplete = true;
+        }
+        let stats = self.reset_apply(params)?;
+        if let Some(rp) = self.reset_point.as_mut() {
+            rp.incomplete = false;
+        }
+        Ok(stats)
+    }
+
+    fn reset_apply(&mut self, params: &ResetParams) -> Result<ResetStats, VmmError> {
         let rp = self
             .reset_point
             .as_ref()

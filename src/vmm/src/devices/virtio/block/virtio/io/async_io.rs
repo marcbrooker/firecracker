@@ -254,6 +254,22 @@ impl AsyncFileEngine {
         Ok(())
     }
 
+    /// As `SyncFileEngine::end_overlay`. The ring keeps the overlay's file
+    /// registered, unused, until the next `start_overlay` makes a new ring.
+    pub fn end_overlay(&mut self) -> Result<(), AsyncIoError> {
+        if let Some(overlay) = self.overlay.as_ref() {
+            if self.ring.num_ops() != 0 {
+                return Err(AsyncIoError::InFlight(self.ring.num_ops()));
+            }
+            overlay
+                .copy_dirty_to(&self.file)
+                .map_err(AsyncIoError::Overlay)?;
+            self.file.sync_data().map_err(AsyncIoError::SyncAll)?;
+            self.overlay = None;
+        }
+        Ok(())
+    }
+
     /// Drop the overlay's writes (an in-place reset). Returns their bytes.
     pub fn reset_overlay(&mut self) -> Option<u64> {
         self.overlay.as_mut().map(Overlay::clear)

@@ -17,14 +17,18 @@ repository.
 
 ## Agent-confirmed, medium
 
-- **A failed mark leaves a started overlay** (R7). `mark_reset_point` drops the
+- **A failed mark leaves a started overlay** (R7). *Fixed:* the state is saved before
+  any drive changes, a failure after that ends every overlay (writing it into
+  the backing file) and leaves no mark, and manual dirty-log mode is enabled
+  after the overlays start. `mark_reset_point` drops the
   previous mark and starts the drives' overlays one by one before the steps that
   can fail. If a later drive's overlay cannot start, the earlier drives keep an
   overlay that no mark names; on a re-mark the old overlay has already been
   merged into the backing file. The same root cause leaves KVM's manual
   dirty-log mode on after a refused `hot_pages` mark (low; documented as
   one-way, but not for a refused mark).
-- **A retried reset returns Ok with memory not at the mark** (R1, R7).
+- **A retried reset returns Ok with memory not at the mark** (R1, R7). *Fixed:*
+  a failed reset puts the pages it took back into the tracking.
   `reset_memory` consumes the dirty-page tracking before the steps that can
   fail. R7 allows resetting again after a failed reset, but the retry no longer
   sees the pages the guest wrote, and leaves them as they were.
@@ -32,23 +36,27 @@ repository.
   R3). The block device's reset drains io_uring with `drain(true)` and drops the
   completions without marking the guest pages the kernel wrote as dirty, so the
   next reset to the mark does not put them back.
-- **A reset that will be refused restores memory first** (R7). `reset_paused`
+- **A reset that will be refused restores memory first** (R7). *Fixed:* a
+  read-only check of the devices and drives runs before the drain. `reset_paused`
   drains I/O and restores guest memory before it checks that each drive and
   device can be reset (for example a drive the guest reset after the mark). The
   reset then fails with memory already at the mark. A mark-side variant (a drive
   path changed after the mark) was judged covered by R7's "fails part way"
   clause; the guest-driven variant was not.
 - **`PATCH /drives` with a new `path_on_host` drops the overlay of a marked
-  drive** (R2). The update is accepted while a mark exists; later guest writes
+  drive** (R2). *Fixed:* the request is refused while the drive is marked. The update is accepted while a mark exists; later guest writes
   go to the new file and a reset cannot return the drive to the mark.
 - **A snapshot after a failed first mark misses acknowledged writes** (R4).
+  *Fixed:* the check looks at each drive's overlay, not at the mark.
   `create_snapshot` checks drives for unsaved overlay bytes only when a reset
   point exists, so a drive with an overlay but no mark is snapshotted without
   them.
 
 ## Agent-confirmed, low
 
-- **No guard against resuming a partly reset microVM** (R7). R7 says such a VM
+- **No guard against resuming a partly reset microVM** (R7). *Fixed:* `Resume`
+  and `resume_vm` are refused after a reset failed part way, until a reset
+  succeeds or the microVM is marked again. R7 says such a VM
   must not be resumed; nothing stops `Resume`.
 - **Block runtime state outside the queue is not restored** (R3, R6): the
   completion eventfd keeps the discarded timeline's count (an interrupt after

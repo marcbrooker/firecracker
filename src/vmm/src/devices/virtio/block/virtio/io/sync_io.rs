@@ -164,6 +164,20 @@ impl SyncFileEngine {
         Ok(())
     }
 
+    /// Write the overlay's writes into the backing file, which then holds
+    /// the drive as it is now, and drop the overlay. Does nothing without
+    /// one. On an error the overlay stays.
+    pub fn end_overlay(&mut self) -> Result<(), SyncIoError> {
+        if let Some(overlay) = self.overlay.as_ref() {
+            overlay
+                .copy_dirty_to(&self.file)
+                .map_err(SyncIoError::Overlay)?;
+            self.file.sync_data().map_err(SyncIoError::SyncAll)?;
+            self.overlay = None;
+        }
+        Ok(())
+    }
+
     /// Drop the overlay's writes (an in-place reset). Returns their bytes.
     pub fn reset_overlay(&mut self) -> Option<u64> {
         self.overlay.as_mut().map(Overlay::clear)

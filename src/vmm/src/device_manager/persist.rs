@@ -708,6 +708,48 @@ impl MMIOVirtioDevices {
         })
     }
 
+    /// Whether `reset_to(states)` would find every device in a state it can
+    /// reset, changing nothing: each device has a saved state of its kind
+    /// (so none was added since), each block device can be reset and still
+    /// has the backing file it was marked with.
+    pub fn check_reset_to(&self, states: &DeviceStates<MMIODeviceState>) -> Result<(), String> {
+        self.for_each_virtio_mmio_device(|dtype, devid, device| {
+            let transport = device.inner.lock().expect("Poisoned lock");
+            let mut locked = transport.locked_device();
+            match dtype {
+                VirtioDeviceType::Block => {
+                    let state = states
+                        .block_devices
+                        .iter()
+                        .find(|s| &s.device_id == devid)
+                        .ok_or_else(|| format!("no saved state for block {devid}"))?;
+                    match (
+                        locked.as_mut_any().downcast_mut::<Block>().unwrap(),
+                        &state.device_state,
+                    ) {
+                        (Block::Virtio(block), BlockState::Virtio(bstate)) => {
+                            block.check_reset_to(bstate)
+                        }
+                        _ => Err(format!("block {devid} is not virtio-block")),
+                    }
+                }
+                VirtioDeviceType::Net => states
+                    .net_devices
+                    .iter()
+                    .any(|s| &s.device_id == devid)
+                    .then_some(())
+                    .ok_or_else(|| format!("no saved state for net {devid}")),
+                VirtioDeviceType::Vsock => states
+                    .vsock_device
+                    .as_ref()
+                    .filter(|s| &s.device_id == devid)
+                    .map(|_| ())
+                    .ok_or_else(|| format!("no saved state for vsock {devid}")),
+                other => Err(format!("{other:?} devices cannot be reset in place")),
+            }
+        })
+    }
+
     /// Call `f(drive_id, device)` for every writable virtio-block drive.
     pub fn for_each_writable_drive(
         &self,

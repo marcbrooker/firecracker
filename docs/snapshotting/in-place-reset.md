@@ -23,7 +23,13 @@ Both requests need the microVM to be paused, except a reset with
   long each part took. With `{"resume_vm": true}` the microVM may be running:
   Firecracker pauses it first, resets it and resumes it, so one request does a
   whole cycle (about 0.3 ms less than three). If the reset fails it stays
-  paused.
+  paused. A reset refused before it changes anything (a drive or device is not
+  as the mark left it) changes nothing. One that fails part way leaves the
+  microVM partly reset: resuming it is refused until a reset succeeds or the
+  microVM is marked again. A mark that fails after its checks leaves no mark
+  and no overlay.
+- While a drive is marked, `PATCH /drives/{id}` with a new `path_on_host` is
+  refused.
 
 ```bash
 curl --unix-socket /tmp/firecracker.socket -X PATCH 'http://localhost/vm' \

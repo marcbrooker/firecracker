@@ -840,6 +840,16 @@ impl DeviceManager {
         }
     }
 
+    /// Whether [`Self::reset_virtio_to`] would accept `state`, changing nothing.
+    pub fn check_reset_virtio_to(&self, state: &DevicesState) -> Result<(), String> {
+        match (&self.virtio_devices, &state.virtio_state) {
+            (VirtioDevices::Mmio(mmio), VirtioDevicesState::Mmio(states)) => {
+                mmio.check_reset_to(states)
+            }
+            _ => Err("only devices on the MMIO transport can be reset".into()),
+        }
+    }
+
     /// Put the virtio devices back to `state` in place (`crate::reset`).
     /// Non-virtio devices (serial, RTC, GPIO) keep their current state.
     /// Returns the number of network frames dropped from the backends, and
