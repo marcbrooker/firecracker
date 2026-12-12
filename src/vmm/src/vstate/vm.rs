@@ -333,21 +333,43 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Sends a pause event to all vCPUs and waits for acknowledgement.
-    pub fn pause_vcpus(&self) -> Result<(), crate::VmmError> {
-        let mut handles = self.vcpus_handles();
-        handles
-            .iter_mut()
-            .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Pause))
-            .map_err(|_| crate::VmmError::VcpuMessage)?;
+    /// Drops replies a vCPU left in its channel (an answer that arrived after
+    /// `RECV_TIMEOUT_SEC`, or one nobody read), so that they are not taken as the
+    /// answers to the next fan-out. Called before every fan-out of this file.
+    fn discard_stale_responses(handles: &[crate::vstate::vcpu::VcpuHandle]) {
+        for (idx, handle) in handles.iter().enumerate() {
+            for stale in handle.response_receiver().try_iter() {
+                crate::logger::warn!("Dropping stale response from vCPU {}: {:?}", idx, stale);
+            }
+        }
+    }
 
-        if handles
+    /// Waits for one reply from every vCPU, always reading all of them (even after
+    /// a mismatch), so that no reply is left queued for the next command.
+    fn collect_responses(
+        handles: &[crate::vstate::vcpu::VcpuHandle],
+    ) -> Vec<Result<crate::VcpuResponse, std::sync::mpsc::RecvTimeoutError>> {
+        handles
             .iter()
             .map(|handle| {
                 handle
                     .response_receiver()
                     .recv_timeout(crate::RECV_TIMEOUT_SEC)
             })
+            .collect()
+    }
+
+    /// Sends a pause event to all vCPUs and waits for acknowledgement.
+    pub fn pause_vcpus(&self) -> Result<(), crate::VmmError> {
+        let mut handles = self.vcpus_handles();
+        Self::discard_stale_responses(&handles);
+        handles
+            .iter_mut()
+            .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Pause))
+            .map_err(|_| crate::VmmError::VcpuMessage)?;
+
+        if Self::collect_responses(&handles)
+            .iter()
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Paused)))
         {
             return Err(crate::VmmError::VcpuMessage);
@@ -358,18 +380,14 @@ impl KvmVm {
     /// Sends a resume event to all vCPUs and waits for acknowledgement.
     pub fn resume_vcpus(&self) -> Result<(), crate::VmmError> {
         let mut handles = self.vcpus_handles();
+        Self::discard_stale_responses(&handles);
         handles
             .iter_mut()
             .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Resume))
             .map_err(|_| crate::VmmError::VcpuMessage)?;
 
-        if handles
+        if Self::collect_responses(&handles)
             .iter()
-            .map(|handle| {
-                handle
-                    .response_receiver()
-                    .recv_timeout(crate::RECV_TIMEOUT_SEC)
-            })
             .any(|response| !matches!(response, Ok(crate::VcpuResponse::Resumed)))
         {
             return Err(crate::VmmError::VcpuMessage);
@@ -387,21 +405,24 @@ impl KvmVm {
         if handles.len() != states.len() || reinit.len() != states.len() {
             return Err(crate::VmmError::VcpuMessage);
         }
+        Self::discard_stale_responses(&handles);
         for ((handle, state), reinit) in handles.iter_mut().zip(states).zip(reinit) {
             handle
                 .send_event(crate::VcpuEvent::ResetState(state.clone(), *reinit))
                 .map_err(|_| crate::VmmError::VcpuMessage)?;
         }
-        for handle in handles.iter() {
-            match handle
-                .response_receiver()
-                .recv_timeout(crate::RECV_TIMEOUT_SEC)
-            {
+        // Report the first failure, after every vCPU's reply has been read.
+        let mut result = Ok(());
+        for response in Self::collect_responses(&handles) {
+            match response {
                 Ok(crate::VcpuResponse::StateReset) => (),
-                other => return Err(crate::VmmError::VcpuReset(format!("{other:?}"))),
+                other if result.is_ok() => {
+                    result = Err(crate::VmmError::VcpuReset(format!("{other:?}")));
+                }
+                _ => (),
             }
         }
-        Ok(())
+        result
     }
 
     /// Saves vCPU states by requesting each vCPU thread to serialize its state.
