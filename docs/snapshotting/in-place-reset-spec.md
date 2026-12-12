@@ -248,3 +248,6 @@ host.
   harnesses' input setup.
 - Earlier, before these checks: a GIC interrupt left active by the reset, and an
   arch timer interrupt left active (R6; random stress).
+- An Unveil run (Lean models, model checking, a failing test per finding) found
+  further defects, not yet fixed; see
+  [in-place-reset-unveil.md](in-place-reset-unveil.md).
