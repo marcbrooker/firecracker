@@ -51,6 +51,69 @@
                 "syscall": "fsync"
             },
             {
+                "syscall": "fdatasync",
+                "comment": "In-place reset: a guest flush syncs a drive's overlay, and a new mark syncs the overlay's writes into the backing file"
+            },
+            {
+                "syscall": "copy_file_range",
+                "comment": "In-place reset: copying a drive's chunks into its overlay, and writing a drive out with a snapshot"
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074041865,
+                        "comment": "FICLONE, in-place reset: writing a drive out with a snapshot as a reflink of its backing file"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 44547,
+                        "comment": "KVM_CHECK_EXTENSION"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 168,
+                        "comment": "KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2, in-place reset with hot pages"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1080602275,
+                        "comment": "KVM_ENABLE_CAP, in-place reset with hot pages: manual dirty log protection"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3222843072,
+                        "comment": "KVM_CLEAR_DIRTY_LOG, in-place reset with hot pages"
+                    }
+                ]
+            },
+            {
                 "syscall": "fallocate",
                 "comment": "Used by the VirtIO block device to punch holes for discard on regular backing files",
                 "args": [
@@ -1751,6 +1814,54 @@
                         "op": "eq",
                         "val": 1074835115,
                         "comment": "KVM_GET_ONE_REG"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074835116,
+                        "comment": "KVM_SET_ONE_REG, in-place reset: putting the vCPU back to the mark"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074048665,
+                        "comment": "KVM_SET_MP_STATE, in-place reset"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1075883694,
+                        "comment": "KVM_ARM_VCPU_INIT, in-place reset: re-initializing a vCPU paused while handling an arch timer interrupt"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1075359457,
+                        "comment": "KVM_SET_DEVICE_ATTR, in-place reset: setting the steal-time area again after re-initializing a vCPU"
                     }
                 ]
             },
