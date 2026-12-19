@@ -15,6 +15,7 @@ use crate::devices::virtio::net::TapError;
 pub mod balloon;
 pub mod block;
 pub mod device;
+pub mod fs;
 pub mod generated;
 mod iov_deque;
 pub mod iovec;
@@ -69,6 +70,10 @@ pub enum ActivateError {
     RequiredFeatureNotAcked(&'static str),
     /// Vsock backend: {0}
     VsockBackend(vsock::VsockError),
+    /// No queue is ready
+    NoReadyQueue,
+    /// The device was already activated once, and cannot be again
+    Reactivation,
 }
 
 /// Trait that helps in upcasting an object to Any

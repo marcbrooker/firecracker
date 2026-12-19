@@ -78,7 +78,8 @@ impl VirtioPciCommonConfig {
 
         match data.len() {
             1 => {
-                let v = self.read_common_config_byte(offset);
+                let needs_reset = device.lock().unwrap().needs_reset();
+                let v = self.read_common_config_byte(offset, needs_reset);
                 data[0] = v;
             }
             2 => {
@@ -137,9 +138,10 @@ impl VirtioPciCommonConfig {
         false
     }
 
-    fn read_common_config_byte(&self, offset: u64) -> u8 {
+    fn read_common_config_byte(&self, offset: u64, needs_reset: bool) -> u8 {
         // The driver is only allowed to do aligned, properly sized access.
         match offset {
+            DEVICE_STATUS if needs_reset => self.driver_status | DEVICE_NEEDS_RESET,
             DEVICE_STATUS => self.driver_status,
             CONFIG_GENERATION => self.config_generation,
             _ => {
@@ -645,6 +647,21 @@ mod tests {
         config.write(NUM_QUEUES, 4u16.as_slice(), device.clone(), false);
         config.read(NUM_QUEUES, num_queues.as_mut_slice(), device.clone());
         assert_eq!(num_queues, 2);
+    }
+
+    // A device that needs a reset shows DEVICE_NEEDS_RESET in its status, on top of the
+    // status the driver set.
+    #[test]
+    fn test_status_reports_needs_reset() {
+        let mut config = default_pci_common_config();
+        let device = default_device();
+        let mut status = 0u8;
+        config.write(DEVICE_STATUS, ACKNOWLEDGE.as_slice(), device.clone(), false);
+        config.read(DEVICE_STATUS, status.as_mut_slice(), device.clone());
+        assert_eq!(status, ACKNOWLEDGE);
+        device.lock().unwrap().needs_reset = true;
+        config.read(DEVICE_STATUS, status.as_mut_slice(), device.clone());
+        assert_eq!(status, ACKNOWLEDGE | DEVICE_NEEDS_RESET);
     }
 
     #[test]

@@ -35,6 +35,9 @@ const MMIO_MAGIC_VALUE: u32 = 0x7472_6976;
 // current version specified by the mmio standard (legacy devices used 1 here)
 const MMIO_VERSION: u32 = 2;
 
+/// What the shared memory length and base registers read as when there is no region.
+const NO_SHM_REGION: u32 = 0xffff_ffff;
+
 /// Implements the
 /// [MMIO](http://docs.oasis-open.org/virtio/virtio/v1.0/cs04/virtio-v1.0-cs04.html#x1-1090002)
 /// transport for virtio devices.
@@ -284,7 +287,16 @@ impl BusDevice for MmioTransport {
                             VIRTIO_MMIO_INT_VRING
                         }
                     }
-                    0x70 => self.device_status,
+                    0x70 => {
+                        if self.locked_device().needs_reset() {
+                            self.device_status | device_status::DEVICE_NEEDS_RESET
+                        } else {
+                            self.device_status
+                        }
+                    }
+                    // No shared memory region: SHMLenLow, SHMLenHigh, SHMBaseLow and
+                    // SHMBaseHigh read as all ones for every SHMSel (virtio 4.2.2).
+                    0xb0 | 0xb4 | 0xb8 | 0xbc => NO_SHM_REGION,
                     0xfc => self.config_generation,
                     _ => {
                         warn!("unknown virtio mmio register read: {:#x}", offset);
@@ -349,6 +361,8 @@ impl BusDevice for MmioTransport {
                     0x94 => self.update_queue_field(|q| hi(&mut q.avail_ring_address, v)),
                     0xa0 => self.update_queue_field(|q| lo(&mut q.used_ring_address, v)),
                     0xa4 => self.update_queue_field(|q| hi(&mut q.used_ring_address, v)),
+                    // SHMSel: there is no shared memory region to select.
+                    0xac => {}
                     _ => {
                         warn!("unknown virtio mmio register write: {:#x}", offset);
                     }
@@ -513,6 +527,7 @@ pub(crate) mod tests {
         config_bytes: [u8; 0xeff],
         activate_should_error: bool,
         reset_should_fail: bool,
+        pub(crate) needs_reset: bool,
     }
 
     impl DummyDevice {
@@ -530,6 +545,7 @@ pub(crate) mod tests {
                 config_bytes: [0; 0xeff],
                 activate_should_error: false,
                 reset_should_fail: false,
+                needs_reset: false,
             }
         }
 
@@ -613,6 +629,10 @@ pub(crate) mod tests {
             self.device_activated
         }
 
+        fn needs_reset(&self) -> bool {
+            self.needs_reset
+        }
+
         fn deactivate(&mut self) {
             self.device_activated = false;
         }
@@ -679,6 +699,51 @@ pub(crate) mod tests {
         d.queue_select = 2;
         assert_eq!(d.with_queue(0, |q| q.max_size), 0);
         assert!(!d.with_queue_mut(|q| q.size = 16));
+    }
+
+    // vhost-user-fs F4: there is no shared memory region, for any SHMSel.
+    #[test]
+    fn test_no_shared_memory_region() {
+        let m = single_region_mem(0x1000);
+        let interrupt = Arc::new(IrqTrigger::new());
+        let mut d = MmioTransport::new(
+            m,
+            interrupt,
+            Arc::new(Mutex::new(DummyDevice::new())),
+            false,
+        );
+        for sel in [0u32, 1, 0xff, u32::MAX] {
+            let mut buf = [0u8; 4];
+            write_le_u32(&mut buf[..], sel);
+            d.write(0x0, 0xac, &buf[..]);
+            for offset in [0xb0, 0xb4, 0xb8, 0xbc] {
+                let mut buf = [0u8; 4];
+                d.read(0x0, offset, &mut buf[..]);
+                assert_eq!(read_le_u32(&buf[..]), 0xffff_ffff, "{sel} {offset:#x}");
+            }
+        }
+    }
+
+    // A device that needs a reset shows DEVICE_NEEDS_RESET in its status, on top of the
+    // status the driver set.
+    #[test]
+    fn test_status_reports_needs_reset() {
+        let m = single_region_mem(0x1000);
+        let interrupt = Arc::new(IrqTrigger::new());
+        let device = Arc::new(Mutex::new(DummyDevice::new()));
+        let mut d = MmioTransport::new(m, interrupt, device.clone(), false);
+        set_device_status(&mut d, device_status::ACKNOWLEDGE);
+        let status = |d: &mut MmioTransport| {
+            let mut buf = [0u8; 4];
+            d.read(0x0, 0x70, &mut buf[..]);
+            read_le_u32(&buf[..])
+        };
+        assert_eq!(status(&mut d), device_status::ACKNOWLEDGE);
+        device.lock().unwrap().needs_reset = true;
+        assert_eq!(
+            status(&mut d),
+            device_status::ACKNOWLEDGE | device_status::DEVICE_NEEDS_RESET
+        );
     }
 
     #[test]

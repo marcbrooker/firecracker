@@ -10,8 +10,10 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+libc = "0.2"
 libfuzzer-sys = "0.4"
-vmm = { path = ".." }
+# `fuzzing` lets the fs target shorten the backend timeout (VhostUserFs::new_for_fuzzing).
+vmm = { path = "..", features = ["fuzzing"] }
 vmm-sys-util = "0.15.0"
 
 # Not part of the Firecracker workspace: built with cargo-fuzz, on nightly.
@@ -20,6 +22,13 @@ vmm-sys-util = "0.15.0"
 [[bin]]
 name = "overlay"
 path = "fuzz_targets/overlay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs"
+path = "fuzz_targets/fs.rs"
 test = false
 doc = false
 bench = false

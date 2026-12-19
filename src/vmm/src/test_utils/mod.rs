@@ -27,6 +27,26 @@ pub fn single_region_mem(region_size: usize) -> GuestMemoryMmap {
     single_region_mem_at(0, region_size)
 }
 
+/// One region of guest memory at 0, mapped shared from a memfd, as a vhost-user backend needs.
+pub fn shared_mem(region_size: usize) -> GuestMemoryMmap {
+    use crate::vstate::memory::MemfdBacking;
+    let mut backing = MemfdBacking::new(region_size as u64, HugePageConfig::None).unwrap();
+    let regions = backing
+        .allocate(
+            &[(GuestAddress(0), region_size)],
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap();
+    GuestMemoryMmap::from_regions(
+        regions
+            .into_iter()
+            .map(|r| GuestRegionMmapExt::dram_from_mmap_region(r, 0))
+            .collect(),
+    )
+    .unwrap()
+}
+
 pub fn single_region_mem_raw(region_size: usize) -> Vec<GuestRegionMmap> {
     single_region_mem_at_raw(0, region_size)
 }

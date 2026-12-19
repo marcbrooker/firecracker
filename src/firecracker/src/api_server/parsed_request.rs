@@ -19,6 +19,7 @@ use super::request::device_passthrough::parse_put_device_passthrough;
 use super::request::drive::{parse_patch_drive, parse_put_drive};
 use super::request::enclave::{parse_get_enclave, parse_put_enclave};
 use super::request::entropy::parse_put_entropy;
+use super::request::fs::parse_put_fs;
 use super::request::instance_info::parse_get_instance_info;
 use super::request::logger::parse_put_logger;
 use super::request::machine_configuration::{
@@ -106,6 +107,7 @@ impl TryFrom<&Request> for ParsedRequest {
             (Method::Put, "drives", Some(body)) => parse_put_drive(body, path_tokens.next()),
             (Method::Put, "enclave", Some(body)) => parse_put_enclave(body, path_tokens),
             (Method::Put, "pmem", Some(body)) => parse_put_pmem(body, path_tokens.next()),
+            (Method::Put, "fs", Some(body)) => parse_put_fs(body, path_tokens.next()),
             (Method::Put, "logger", Some(body)) => parse_put_logger(body),
             (Method::Put, "serial", Some(body)) => parse_put_serial(body),
             (Method::Put, "machine-config", Some(body)) => parse_put_machine_config(body),

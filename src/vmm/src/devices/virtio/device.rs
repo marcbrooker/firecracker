@@ -70,6 +70,7 @@ pub enum VirtioDeviceType {
     Vsock = virtio_ids::VIRTIO_ID_VSOCK as u8,
     Mem = virtio_ids::VIRTIO_ID_MEM as u8,
     Pmem = virtio_ids::VIRTIO_ID_PMEM as u8,
+    Fs = virtio_ids::VIRTIO_ID_FS as u8,
 }
 
 /// Unique identifier for a virtio device: its type and string ID.
@@ -233,6 +234,12 @@ pub trait VirtioDevice: AsAny + MutEventSubscriber + Send {
 
     /// Checks if the resources of this device are activated.
     fn is_activated(&self) -> bool;
+
+    /// Whether the device has failed after activation and the driver must reset it. The
+    /// transport reports this as `DEVICE_NEEDS_RESET` in the device status.
+    fn needs_reset(&self) -> bool {
+        false
+    }
 
     /// Set the device state to Inactive
     fn deactivate(&mut self);

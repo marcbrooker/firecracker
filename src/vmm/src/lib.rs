@@ -148,6 +148,7 @@ use crate::devices::virtio::balloon::{
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
+use crate::devices::virtio::fs::VhostUserFs;
 use crate::devices::virtio::mem::device::VirtioMem;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemStatus};
 use crate::devices::virtio::net::Net;
@@ -380,6 +381,7 @@ impl Vmm {
         let mut net = Vec::new();
         let mut net_with_mmds = Vec::new();
         let mut pmem = Vec::new();
+        let mut fs_devices = Vec::new();
         let mut balloon = None;
         let mut vsock = None;
         let mut entropy = None;
@@ -432,6 +434,11 @@ impl Vmm {
                         memory_hotplug = Some(MemoryHotplugConfig::from(m));
                     }
                 }
+                VirtioDeviceType::Fs => {
+                    if let Some(f) = device.as_any().downcast_ref::<VhostUserFs>() {
+                        fs_devices.push(f.config());
+                    }
+                }
             });
 
         if let Some(pci_devices) = self.device_manager.pci_devices() {
@@ -466,6 +473,7 @@ impl Vmm {
             vsock,
             entropy,
             pmem_devices: pmem,
+            fs_devices,
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
             serial_config: None,
             memory_hotplug,
@@ -497,6 +505,9 @@ impl Vmm {
                     && b.is_vhost_user()
                 {
                     tuples.push(("vhost-user-block", b.id().to_owned()));
+                }
+                if let VirtioDeviceType::Fs = device_type {
+                    tuples.push(("vhost-user-fs", device.id().to_owned()));
                 }
             });
         if let Some(pci_devices) = self.device_manager.pci_devices() {

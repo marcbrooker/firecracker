@@ -486,6 +486,39 @@ paths:
           schema:
             $ref: "#/definitions/Error"
 
+  /fs/{fs_id}:
+    put:
+      summary: Adds a vhost-user-fs device. Pre-boot only.
+      description:
+        Connects to the vhost-user-fs backend at the given socket, checks what it offers,
+        and adds a virtio-fs device served by it. The backend supplies the mount tag.
+        The request fails, and nothing is added, if the backend is refused or does not
+        answer within 5 seconds.
+      operationId: putFsDevice
+      parameters:
+        - name: fs_id
+          in: path
+          description: The id of the vhost-user-fs device
+          required: true
+          type: string
+        - name: body
+          in: body
+          description: vhost-user-fs device properties
+          required: true
+          schema:
+            $ref: "#/definitions/FsDevice"
+      responses:
+        204:
+          description: The device is added
+        400:
+          description: The device cannot be added, for the reason given
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error.
+          schema:
+            $ref: "#/definitions/Error"
+
   /pmem/{id}:
     put:
       summary: Creates or updates a pmem device. Pre-boot only.
@@ -1612,6 +1645,19 @@ definitions:
         type: integer
         description: Suggested optimal (maximum) I/O size, in units of logical blocks.
 
+  FsDevice:
+    type: object
+    required:
+      - fs_id
+      - socket
+    properties:
+      fs_id:
+        type: string
+        description: Identifier of the device.
+      socket:
+        type: string
+        description: Path of the vhost-user-fs backend's socket, such as virtiofsd's.
+
   Pmem:
     type: object
     required:
@@ -1783,6 +1829,11 @@ definitions:
         description: Configurations for all pmem devices.
         items:
           $ref: "#/definitions/Pmem"
+      fs-devices:
+        type: array
+        description: Configurations for all vhost-user-fs devices.
+        items:
+          $ref: "#/definitions/FsDevice"
       vsock:
         $ref: "#/definitions/Vsock"
       entropy:

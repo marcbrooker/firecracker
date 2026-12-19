@@ -438,6 +438,9 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
                         transport_state,
                     });
                 }
+                VirtioDeviceType::Fs => {
+                    unreachable!("can_snapshot refuses vhost-user-fs devices")
+                }
             };
 
             Ok(())

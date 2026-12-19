@@ -747,6 +747,9 @@ impl<'a> Persist<'a> for PciDevices {
                         transport_state,
                     });
                 }
+                VirtioDeviceType::Fs => {
+                    unreachable!("can_snapshot refuses vhost-user-fs devices")
+                }
                 VirtioDeviceType::Mem => {
                     let mem_dev = locked_virtio_dev
                         .as_mut_any()

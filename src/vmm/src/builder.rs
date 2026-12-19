@@ -306,6 +306,18 @@ pub fn build_microvm_for_boot(
         pmem_devices,
         event_manager,
     )?;
+    for fs in vm_resources.fs.devices.iter() {
+        let id = fs.lock().expect("Poisoned lock").id().to_string();
+        // The device mutex mustn't be locked here otherwise it will deadlock.
+        device_manager.attach_boot_virtio_device(
+            &vm,
+            id,
+            fs.clone(),
+            &mut boot_cmdline,
+            event_manager,
+            true,
+        )?;
+    }
 
     if let Some(unix_vsock) = vm_resources.vsock.get() {
         attach_unixsock_vsock_device(

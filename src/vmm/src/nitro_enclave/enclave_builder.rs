@@ -222,7 +222,8 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
 /// would be configured successfully and then never reach the guest. A vhost-user
 /// block is attached like any other block, but its backend maps guest memory by
 /// fd, and an enclave's names /dev/nitro_enclaves rather than something a
-/// backend can map.
+/// backend can map. A vhost-user-fs device has both problems: the enclave
+/// builder never attaches it, and its backend could not map the memory.
 fn validate_supported_devices(vm_resources: &VmResources) -> Result<(), EnclaveBuilderError> {
     let has_vhost_user_block = vm_resources
         .block
@@ -234,6 +235,7 @@ fn validate_supported_devices(vm_resources: &VmResources) -> Result<(), EnclaveB
         (!vm_resources.pmem.configs.is_empty(), "pmem"),
         (vm_resources.memory_hotplug.is_some(), "memory hotplug"),
         (has_vhost_user_block, "vhost-user block"),
+        (!vm_resources.fs.devices.is_empty(), "vhost-user-fs"),
         (
             !vm_resources.device_passthrough.configs.is_empty(),
             "passthrough",
@@ -802,11 +804,19 @@ mod tests {
             .configs
             .push(DevicePassthroughConfig::default());
 
+        // A vhost-user-fs device would otherwise be configured and silently left out.
+        let mut fs = clean();
+        let (fs_device, _backend) = crate::devices::virtio::fs::device::tests::device(
+            crate::devices::virtio::fs::fake_backend::Behaviour::default(),
+        );
+        fs.fs.devices.push(Arc::new(Mutex::new(fs_device)));
+
         for (expected, resources) in [
             ("balloon", balloon),
             ("pmem", pmem),
             ("memory hotplug", hotplug),
             ("passthrough", passthrough),
+            ("vhost-user-fs", fs),
         ] {
             let err = validate_supported_devices(&resources).unwrap_err();
             assert!(

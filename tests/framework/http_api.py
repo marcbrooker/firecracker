@@ -183,6 +183,7 @@ class Api:
         self.actions = Resource(self, "/actions")
         self.boot = Resource(self, "/boot-source")
         self.drive = Resource(self, "/drives", "drive_id")
+        self.fs = Resource(self, "/fs", "fs_id")
         self.version = Resource(self, "/version")
         self.logger = Resource(self, "/logger")
         self.machine_config = Resource(self, "/machine-config")

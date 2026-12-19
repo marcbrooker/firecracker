@@ -291,7 +291,16 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
     /// owner of the session.
     pub fn new(socket_path: &str, num_queues: u64) -> Result<Self, VhostUserError> {
         let stream = UnixStream::connect(socket_path).map_err(VhostUserError::Connect)?;
+        Self::from_stream(stream, socket_path, num_queues)
+    }
 
+    /// Take a stream already connected to the backend at `socket_path`, and mark self as an
+    /// owner of the session.
+    pub fn from_stream(
+        stream: UnixStream,
+        socket_path: &str,
+        num_queues: u64,
+    ) -> Result<Self, VhostUserError> {
         let vu = T::from_stream(stream, num_queues);
         vu.set_owner().map_err(VhostUserError::VhostUserSetOwner)?;
 

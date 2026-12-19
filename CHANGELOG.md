@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- Added a vhost-user-fs device (developer preview): `PUT /fs/{fs_id}` and the
+  `fs-devices` configuration key give the guest a virtio-fs device served by a
+  vhost-user backend such as virtiofsd. See
+  [Vhost-user fs device](docs/api_requests/fs-vhost-user.md).
 - Added in-place reset (experimental, aarch64): `PUT /snapshot/reset-mark` and
   `PUT /snapshot/reset` put a paused microVM back to a marked point without a
   new process or a snapshot load, copying back only the guest pages and drive
